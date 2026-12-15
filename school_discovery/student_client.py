@@ -1,19 +1,50 @@
 from __future__ import annotations
 
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
 from urllib.parse import quote
 
 import httpx
 from pydantic import ValidationError
 
+from school_discovery.circuit_breaker import (
+    AsyncCircuitBreaker,
+    CircuitBreakerOpenError,
+)
+from school_discovery.config import Settings
 from school_discovery.consul import ConsulClient, ConsulError, ServiceInstance
+from school_discovery.fallback import LastKnownGoodCache
 from school_discovery.load_balancer import RoundRobinLoadBalancer
+from school_discovery.retry import RetryOperationTimeout, RetryPolicy
+from school_discovery.resilience_metrics import ResilienceMetrics
 from school_discovery.schemas import StudentLookupRequest, StudentResponse
 
 
 class StudentServiceClientError(RuntimeError):
-    def __init__(self, message: str, status_code: int) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int,
+        *,
+        retryable: bool | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retryable = (
+            status_code in {502, 503, 504} if retryable is None else retryable
+        )
+
+
+@dataclass(frozen=True)
+class StudentLookupResult:
+    student: StudentResponse
+    degraded: bool = False
+    fallback_used: bool = False
+    source: str = "student_service"
+    reason: str | None = None
+    cache_age_seconds: float | None = None
 
 
 class StudentServiceClient:
@@ -24,10 +55,85 @@ class StudentServiceClient:
         consul_client: ConsulClient,
         http_client: httpx.AsyncClient,
         load_balancer: RoundRobinLoadBalancer,
+        *,
+        settings: Settings | None = None,
+        circuit_breaker: AsyncCircuitBreaker[StudentResponse] | None = None,
+        retry_policy: RetryPolicy | None = None,
+        resilience_metrics: ResilienceMetrics | None = None,
     ) -> None:
+        resolved_settings = settings or Settings(_env_file=None)
         self._consul_client = consul_client
         self._http_client = http_client
         self._load_balancer = load_balancer
+        self.resilience_metrics = resilience_metrics or ResilienceMetrics()
+        self._dependency = "grade-service:student-service"
+        self.fallback_cache: LastKnownGoodCache[StudentResponse] = LastKnownGoodCache(
+            ttl_seconds=resolved_settings.fallback_cache_ttl_seconds,
+            max_entries=resolved_settings.fallback_cache_max_entries,
+            copy_value=lambda value: value.model_copy(deep=True),
+        )
+        self.retry_policy = retry_policy or RetryPolicy(
+            max_attempts=resolved_settings.retry_max_attempts,
+            initial_delay_seconds=resolved_settings.retry_initial_delay_seconds,
+            backoff_multiplier=resolved_settings.retry_backoff_multiplier,
+            max_delay_seconds=resolved_settings.retry_max_delay_seconds,
+            operation_timeout_seconds=(
+                resolved_settings.resilience_operation_timeout_seconds
+            ),
+            enabled=resolved_settings.retry_enabled,
+        )
+        self.circuit_breaker = circuit_breaker or AsyncCircuitBreaker(
+            self._dependency,
+            failure_rate_threshold=(
+                resolved_settings.circuit_breaker_failure_rate_threshold
+            ),
+            sliding_window_size=(
+                resolved_settings.circuit_breaker_sliding_window_size
+            ),
+            minimum_calls=resolved_settings.circuit_breaker_minimum_calls,
+            open_duration_seconds=(
+                resolved_settings.circuit_breaker_open_duration_seconds
+            ),
+            half_open_max_calls=(
+                resolved_settings.circuit_breaker_half_open_max_calls
+            ),
+            enabled=resolved_settings.circuit_breaker_enabled,
+            failure_predicate=self._is_infrastructure_failure,
+        )
+
+    async def get_student_with_fallback(
+        self,
+        student_id: int,
+        *,
+        class_name: str | None = None,
+        request_id: str | None = None,
+    ) -> StudentLookupResult:
+        cache_key = self._cache_key(student_id, class_name)
+        try:
+            student = await self.get_student(
+                student_id,
+                class_name=class_name,
+                request_id=request_id,
+            )
+        except StudentServiceClientError as exc:
+            if exc.status_code not in {502, 503, 504}:
+                raise
+            cached = await self.fallback_cache.get(cache_key)
+            if cached is None:
+                raise
+            result = StudentLookupResult(
+                student=cached.value,
+                degraded=True,
+                fallback_used=True,
+                source="last_known_good",
+                reason=self._fallback_reason(exc.status_code),
+                cache_age_seconds=round(cached.age_seconds, 3),
+            )
+            await self.resilience_metrics.record_fallback(
+                self._dependency, result.reason or "unknown"
+            )
+            return result
+        return StudentLookupResult(student=student)
 
     async def get_student(
         self,
@@ -39,14 +145,17 @@ class StudentServiceClient:
         if student_id <= 0:
             raise ValueError("student_id must be positive")
         params = {"class_name": class_name} if class_name is not None else None
-        return await self._request_student(
-            "GET",
-            f"/api/students/{student_id}",
-            params=params,
-            request_id=request_id,
+        return await self._run_resilient_call(
+            lambda: self._request_student(
+                "GET",
+                f"/api/students/{student_id}",
+                params=params,
+                request_id=request_id,
+                retry_safe=True,
+                expected_student_id=student_id,
+                expected_class_name=class_name,
+            ),
             retry_safe=True,
-            expected_student_id=student_id,
-            expected_class_name=class_name,
         )
 
     async def lookup_student(
@@ -55,15 +164,97 @@ class StudentServiceClient:
         *,
         request_id: str | None = None,
     ) -> StudentResponse:
-        return await self._request_student(
-            "POST",
-            "/api/students/lookup",
-            payload=lookup,
-            request_id=request_id,
+        return await self._run_resilient_call(
+            lambda: self._request_student(
+                "POST",
+                "/api/students/lookup",
+                payload=lookup,
+                request_id=request_id,
+                retry_safe=False,
+                expected_student_id=lookup.student_id,
+                expected_class_name=lookup.class_name,
+            ),
             retry_safe=False,
-            expected_student_id=lookup.student_id,
-            expected_class_name=lookup.class_name,
         )
+
+    async def _run_resilient_call(
+        self,
+        operation: Callable[[], Awaitable[StudentResponse]],
+        *,
+        retry_safe: bool,
+    ) -> StudentResponse:
+        started = time.perf_counter()
+
+        async def protected_operation() -> StudentResponse:
+            try:
+                return await self.retry_policy.execute(
+                    operation,
+                    should_retry=self._is_retryable_failure,
+                    retry_safe=retry_safe,
+                )
+            except RetryOperationTimeout as exc:
+                raise StudentServiceClientError(
+                    "Student service operation exceeded its time budget", 504
+                ) from exc
+
+        try:
+            try:
+                result = await self.circuit_breaker.call(protected_operation)
+            except CircuitBreakerOpenError as exc:
+                raise StudentServiceClientError(
+                    "Student service is temporarily unavailable", 503
+                ) from exc
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            succeeded = not (
+                isinstance(exc, StudentServiceClientError)
+                and exc.status_code >= 500
+            )
+            await self.resilience_metrics.record_operation(
+                self._dependency,
+                succeeded=succeeded,
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            raise
+        await self.resilience_metrics.record_operation(
+            self._dependency,
+            succeeded=True,
+            duration_ms=(time.perf_counter() - started) * 1000,
+        )
+        return result
+
+    async def resilience_snapshot(self) -> dict[str, object]:
+        breaker = await self.circuit_breaker.snapshot()
+        retry = await self.retry_policy.snapshot()
+        return {
+            "calls": await self.resilience_metrics.snapshot(),
+            "circuit_breakers": {breaker.dependency: asdict(breaker)},
+            "retry_policies": {breaker.dependency: asdict(retry)},
+            "fallback_cache": await self.fallback_cache.snapshot(),
+        }
+
+    @staticmethod
+    def _is_infrastructure_failure(exc: Exception) -> bool:
+        if isinstance(exc, StudentServiceClientError):
+            return exc.status_code >= 500
+        return True
+
+    @staticmethod
+    def _is_retryable_failure(exc: Exception) -> bool:
+        return isinstance(exc, StudentServiceClientError) and exc.retryable
+
+    @staticmethod
+    def _cache_key(student_id: int, class_name: str | None) -> tuple[int, str | None]:
+        return student_id, class_name
+
+    @staticmethod
+    def _fallback_reason(status_code: int) -> str:
+        if status_code == 504:
+            return "student_service_timeout"
+        if status_code == 502:
+            return "student_service_invalid_or_failed_response"
+        return "student_service_unavailable"
 
     async def _request_student(
         self,
@@ -96,7 +287,7 @@ class StudentServiceClient:
         last_error: Exception | None = None
         attempts = len(instances) if retry_safe else 1
 
-        for _ in range(attempts):
+        for attempt_index in range(attempts):
             instance = await self._load_balancer.select(
                 instances, excluded_ids=failed_ids
             )
@@ -104,6 +295,9 @@ class StudentServiceClient:
                 break
 
             try:
+                await self.resilience_metrics.increment(
+                    self._dependency, "downstream_attempts"
+                )
                 response = await self._http_client.request(
                     method,
                     self._instance_url(instance, path),
@@ -122,6 +316,10 @@ class StudentServiceClient:
                 failed_ids.add(instance.service_id)
                 last_error = exc
                 if retry_safe:
+                    if attempt_index + 1 < attempts:
+                        await self.resilience_metrics.increment(
+                            self._dependency, "instance_failover_attempts"
+                        )
                     continue
                 break
 
@@ -133,7 +331,8 @@ class StudentServiceClient:
 
             if not 200 <= response.status_code < 300:
                 last_error = StudentServiceClientError(
-                    f"Student service returned HTTP {response.status_code}", 502
+                    f"Student service returned HTTP {response.status_code}",
+                    response.status_code,
                 )
                 failed_ids.add(instance.service_id)
                 if retry_safe:
@@ -152,13 +351,17 @@ class StudentServiceClient:
                     raise ValueError(
                         "Student service response does not match the request"
                     )
+                await self.fallback_cache.put(
+                    self._cache_key(expected_student_id, expected_class_name),
+                    student,
+                )
                 return student
             except (ValueError, TypeError, ValidationError) as exc:
-                last_error = exc
-                failed_ids.add(instance.service_id)
-                if retry_safe:
-                    continue
-                break
+                raise StudentServiceClientError(
+                    "Student service returned an invalid response",
+                    502,
+                    retryable=False,
+                ) from exc
 
         if isinstance(last_error, (httpx.ReadTimeout, httpx.WriteTimeout)):
             raise StudentServiceClientError(

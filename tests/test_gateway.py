@@ -43,6 +43,7 @@ def make_gateway(
     cache_ttl: float = 0,
     rate_limit: int = 30,
     consul_status: int = 200,
+    settings: Settings | None = None,
 ) -> tuple[
     object,
     httpx.AsyncClient,
@@ -86,7 +87,8 @@ def make_gateway(
         discovery_cache_ttl_seconds=cache_ttl,
     )
     app = create_gateway_app(
-        Settings(
+        settings
+        or Settings(
             _env_file=None,
             service_name="student-service",
             discovery_cache_ttl_seconds=cache_ttl,
@@ -395,6 +397,236 @@ def test_gateway_metrics_are_hidden_from_non_loopback_clients() -> None:
     try:
         with TestClient(app, client=("203.0.113.9", 50000)) as client:
             response = client.get("/_internal/metrics")
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    assert response.status_code == 404
+
+
+def test_gateway_retries_transient_get_without_changing_request_id() -> None:
+    requests: list[httpx.Request] = []
+
+    def downstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(503, json={"detail": "try again"}, request=request)
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    app, consul_http, service_http, _, _ = make_gateway(
+        downstream,
+        settings=Settings(
+            _env_file=None,
+            service_name="student-service",
+            retry_enabled=True,
+            retry_max_attempts=3,
+            retry_initial_delay_seconds=0,
+            retry_max_delay_seconds=0,
+            circuit_breaker_enabled=True,
+        ),
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.get(
+                "/api/students/1",
+                headers={"X-Request-ID": "retry-stable-id"},
+            )
+        retry_metrics = asyncio.run(
+            app.state.retry_policies["student-service"].snapshot()
+        )
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert len(requests) == 2
+    assert [request.headers["X-Request-ID"] for request in requests] == [
+        "retry-stable-id",
+        "retry-stable-id",
+    ]
+    assert retry_metrics.retry_attempts == 1
+    assert retry_metrics.retry_successes == 1
+
+
+def test_gateway_counts_http500_as_breaker_failure_without_retry() -> None:
+    requests: list[httpx.Request] = []
+
+    def downstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, json={"detail": "upstream failure"}, request=request)
+
+    app, consul_http, service_http, _, _ = make_gateway(
+        downstream,
+        settings=Settings(
+            _env_file=None,
+            service_name="student-service",
+            retry_enabled=True,
+            retry_max_attempts=3,
+            retry_initial_delay_seconds=0,
+            retry_max_delay_seconds=0,
+            circuit_breaker_enabled=True,
+            circuit_breaker_minimum_calls=1,
+            circuit_breaker_sliding_window_size=1,
+            circuit_breaker_failure_rate_threshold=50,
+        ),
+    )
+    try:
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            response = client.get("/api/students/1")
+            metrics = client.get("/_internal/metrics/resilience").json()
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    breaker = metrics["circuit_breakers"]["student-service"]
+    retry = metrics["retry_policies"]["student-service"]
+    assert response.status_code == 500
+    assert response.json() == {"detail": "upstream failure"}
+    assert breaker["state"] == "OPEN"
+    assert breaker["failures"] == 1
+    assert retry["attempts"] == 1
+    assert len(requests) == 1
+
+
+def test_gateway_returns_explicit_last_known_good_fallback_for_get() -> None:
+    should_fail = [False]
+
+    def downstream(request: httpx.Request) -> httpx.Response:
+        if should_fail[0]:
+            raise httpx.ConnectError("simulated connection failure", request=request)
+        return httpx.Response(
+            200,
+            json={"student_id": 1, "name": "real upstream record"},
+            request=request,
+        )
+
+    app, consul_http, service_http, _, _ = make_gateway(
+        downstream,
+        settings=Settings(
+            _env_file=None,
+            service_name="student-service",
+            retry_enabled=False,
+            circuit_breaker_enabled=False,
+            fallback_cache_ttl_seconds=30,
+        ),
+    )
+    try:
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            original = client.get("/api/students/1")
+            should_fail[0] = True
+            degraded = client.get(
+                "/api/students/1",
+                headers={"X-Request-ID": "fallback-trace"},
+            )
+            metrics = client.get(
+                "/_internal/metrics/resilience",
+                headers={"X-Request-ID": "metrics-trace"},
+            )
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    assert original.status_code == 200
+    assert degraded.status_code == 200
+    fallback = degraded.json()
+    assert fallback["degraded"] is True
+    assert fallback["fallback_used"] is True
+    assert fallback["source"] == "last_known_good"
+    assert fallback["reason"] == "downstream_service_unavailable"
+    assert fallback["cache_age_seconds"] >= 0
+    assert fallback["request_id"] == "fallback-trace"
+    assert fallback["data"] == {
+        "student_id": 1,
+        "name": "real upstream record",
+    }
+    assert degraded.headers["X-Request-ID"] == "fallback-trace"
+    assert metrics.status_code == 200
+    assert metrics.json()["fallback"]["activations"] == 1
+    assert metrics.json()["fallback"]["reasons"] == {
+        "downstream_service_unavailable": 1
+    }
+
+
+def test_gateway_breaker_opens_and_loopback_metrics_report_state() -> None:
+    requests: list[httpx.Request] = []
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ConnectError("simulated outage", request=request)
+
+    app, consul_http, service_http, _, _ = make_gateway(
+        unavailable,
+        settings=Settings(
+            _env_file=None,
+            service_name="student-service",
+            retry_enabled=False,
+            circuit_breaker_enabled=True,
+            circuit_breaker_minimum_calls=1,
+        ),
+    )
+    try:
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            first = client.get("/api/students/1")
+            second = client.get("/api/students/1")
+            metrics = client.get("/_internal/metrics/resilience")
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    breaker = metrics.json()["circuit_breakers"]["student-service"]
+    assert first.status_code == 503
+    assert second.status_code == 503
+    assert len(requests) == 1
+    assert breaker["state"] == "OPEN"
+    assert breaker["failures"] == 1
+    assert breaker["rejected_calls"] == 1
+    assert metrics.json()["retry_policies"]["student-service"]["attempts"] == 1
+
+
+def test_gateway_does_not_fallback_over_http_404_or_500() -> None:
+    mode = ["success"]
+
+    def downstream(request: httpx.Request) -> httpx.Response:
+        if mode[0] == "404":
+            return httpx.Response(404, json={"detail": "missing"}, request=request)
+        if mode[0] == "500":
+            return httpx.Response(500, json={"detail": "application failure"}, request=request)
+        return httpx.Response(200, json={"known": True}, request=request)
+
+    app, consul_http, service_http, _, _ = make_gateway(
+        downstream,
+        settings=Settings(
+            _env_file=None,
+            service_name="student-service",
+            retry_enabled=False,
+            circuit_breaker_enabled=False,
+        ),
+    )
+    try:
+        with TestClient(app) as client:
+            assert client.get("/api/students/1").status_code == 200
+            mode[0] = "404"
+            not_found = client.get("/api/students/1")
+            mode[0] = "500"
+            server_error = client.get("/api/students/1")
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    assert not_found.status_code == 404
+    assert not_found.json() == {"detail": "missing"}
+    assert server_error.status_code == 500
+    assert server_error.json() == {"detail": "application failure"}
+
+
+def test_resilience_metrics_are_loopback_only() -> None:
+    app, consul_http, service_http, _, _ = make_gateway(
+        lambda request: httpx.Response(200, json={})
+    )
+    try:
+        with TestClient(app, client=("203.0.113.12", 50000)) as client:
+            response = client.get("/_internal/metrics/resilience")
     finally:
         asyncio.run(service_http.aclose())
         asyncio.run(consul_http.aclose())
