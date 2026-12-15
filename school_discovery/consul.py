@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -30,10 +34,33 @@ class ConsulClient:
         consul_url: str,
         timeout_seconds: float = 5.0,
         client: httpx.AsyncClient | None = None,
+        discovery_cache_ttl_seconds: float = 0.0,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if (
+            not math.isfinite(discovery_cache_ttl_seconds)
+            or discovery_cache_ttl_seconds < 0
+        ):
+            raise ValueError(
+                "discovery_cache_ttl_seconds must be finite and not negative"
+            )
         self._base_url = consul_url.rstrip("/")
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._owns_client = client is None
+        self._discovery_cache_ttl_seconds = discovery_cache_ttl_seconds
+        self._monotonic = monotonic
+        self._discovery_cache: dict[
+            str, tuple[float, tuple[ServiceInstance, ...]]
+        ] = {}
+        self._discovery_locks: dict[str, asyncio.Lock] = {}
+        self._discovery_locks_guard = asyncio.Lock()
+        self._discovery_metrics = {
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "cache_refreshes": 0,
+            "cache_invalidations": 0,
+            "consul_discovery_requests": 0,
+        }
 
     @staticmethod
     def registration_payload(
@@ -91,6 +118,59 @@ class ConsulClient:
         )
 
     async def discover_healthy_instances(
+        self, service_name: str
+    ) -> list[ServiceInstance]:
+        lock = await self._lock_for_service(service_name)
+        async with lock:
+            now = self._monotonic()
+            cached = self._discovery_cache.get(service_name)
+            if (
+                self._discovery_cache_ttl_seconds > 0
+                and cached is not None
+                and now < cached[0]
+            ):
+                self._discovery_metrics["cache_hits"] += 1
+                return list(cached[1])
+
+            if cached is not None:
+                self._discovery_cache.pop(service_name, None)
+
+            self._discovery_metrics["cache_misses"] += 1
+            self._discovery_metrics["consul_discovery_requests"] += 1
+            instances = await self._discover_healthy_instances_from_consul(
+                service_name
+            )
+            if self._discovery_cache_ttl_seconds > 0:
+                self._discovery_cache[service_name] = (
+                    self._monotonic() + self._discovery_cache_ttl_seconds,
+                    tuple(instances),
+                )
+                self._discovery_metrics["cache_refreshes"] += 1
+            return instances
+
+    async def invalidate_discovery_cache(self, service_name: str) -> None:
+        lock = await self._lock_for_service(service_name)
+        async with lock:
+            if self._discovery_cache.pop(service_name, None) is not None:
+                self._discovery_metrics["cache_invalidations"] += 1
+
+    def discovery_metrics(self) -> dict[str, int | float]:
+        hits = self._discovery_metrics["cache_hits"]
+        misses = self._discovery_metrics["cache_misses"]
+        return {
+            **self._discovery_metrics,
+            "cache_hit_rate": hits / (hits + misses) if hits + misses else 0.0,
+        }
+
+    async def _lock_for_service(self, service_name: str) -> asyncio.Lock:
+        async with self._discovery_locks_guard:
+            lock = self._discovery_locks.get(service_name)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._discovery_locks[service_name] = lock
+            return lock
+
+    async def _discover_healthy_instances_from_consul(
         self, service_name: str
     ) -> list[ServiceInstance]:
         response = await self._request(

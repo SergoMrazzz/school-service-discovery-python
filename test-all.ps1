@@ -1,6 +1,7 @@
 param(
     [switch]$SkipLiveFailover,
-    [switch]$SkipLoadBalancing
+    [switch]$SkipLoadBalancing,
+    [switch]$RunPerformanceBenchmark
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +16,7 @@ if (-not (Test-Path $Python)) {
 Push-Location $ProjectRoot
 try {
     Write-Output '== Python compilation =='
-    & $Python -m compileall -q school_discovery tests
+    & $Python -m compileall -q school_discovery tests test-performance.py
     if ($LASTEXITCODE -ne 0) {
         throw "compileall failed with exit code $LASTEXITCODE"
     }
@@ -25,8 +26,10 @@ try {
     foreach ($scriptName in @(
         'start-all.ps1',
         'stop-all.ps1',
+        'test-gateway.ps1',
         'test-loadbalancing.ps1',
         'test-failover.ps1',
+        'test-performance.ps1',
         'test-all.ps1'
     )) {
         $parseErrors = @()
@@ -55,6 +58,12 @@ try {
         throw "start-all.ps1 failed with exit code $LASTEXITCODE"
     }
 
+    Write-Output '== API Gateway routing and rate limiting =='
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test-gateway.ps1
+    if ($LASTEXITCODE -ne 0) {
+        throw "test-gateway.ps1 failed with exit code $LASTEXITCODE"
+    }
+
     if (-not $SkipLoadBalancing) {
         Write-Output '== Sequential Load Balancing =='
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test-loadbalancing.ps1
@@ -68,6 +77,14 @@ try {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test-failover.ps1
         if ($LASTEXITCODE -ne 0) {
             throw "test-failover.ps1 failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    if ($RunPerformanceBenchmark) {
+        Write-Output '== Bounded performance benchmark on isolated temporary Gateway =='
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test-performance.ps1
+        if ($LASTEXITCODE -ne 0) {
+            throw "test-performance.ps1 failed with exit code $LASTEXITCODE"
         }
     }
 

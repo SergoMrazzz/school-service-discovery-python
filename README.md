@@ -1,25 +1,26 @@
-# System szkolny — Service Discovery
+# System szkolny — Service Discovery, komunikacja REST i API Gateway
 
-Projekt **Zadanie 2 — Service Discovery** z przedmiotu **Systemy rozproszone** na Politechnice Koszalińskiej. Wariant: **System Szkolny**. Zgodnie ze zgodą prowadzącego, usługi są zaimplementowane w Pythonie, FastAPI i HashiCorp Consul.
+Projekt **Zadanie 2 — Service Discovery** oraz **Zadanie 3 — Load Balancing, RPC i API Gateway** z przedmiotu **Systemy rozproszone** na Politechnice Koszalińskiej. Wariant: **System Szkolny**. Zgodnie ze zgodą prowadzącego, usługi są zaimplementowane w Pythonie, FastAPI i HashiCorp Consul. Zadanie 3 obejmuje cache discovery, deklaratywnego klienta REST oraz osobną aplikację API Gateway.
 
 - Indeks studenta: `19848`
 - Stos: Python 3.12, FastAPI, Uvicorn, HTTPX, HashiCorp Consul, pytest, Windows PowerShell
 
 ## Architektura
 
-Pięć niezależnych procesów FastAPI korzysta ze wspólnej fabryki aplikacji, konfiguracji, klienta HTTP Consula i runnera:
+Pięć niezależnych procesów FastAPI korzysta ze wspólnej fabryki aplikacji, konfiguracji, klienta HTTP Consula i runnera. `grade-service` może pobrać typowane dane studenta przez `StudentServiceClient`; zachowano też wcześniejszy bezpośredni przykład HTTPX:
 
 | Usługa Consul | Przykładowy endpoint |
 |---|---|
 | `student-service` | `GET /students` |
-| `grade-service` | `GET /grades` |
+| `grade-service` | `GET /grades`, `GET /api/grades/student-service` |
 | `schedule-service` | `GET /lessons` |
 | `attendance-service` | `GET /attendance` |
 | `fee-service` | `GET /fees` |
+| `api-gateway` | `http://127.0.0.1:8080` — stały punkt wejścia, nie jest rejestrowany jako backend w Consulu |
 
 Każda usługa udostępnia też `GET /health` i `GET /info`. Przykładowe odpowiedzi domenowe są statyczne, oznaczone polem `example` i nie wymagają bazy danych.
 
-Wszystkie aplikacje współdzielą `school_discovery/app.py`, `config.py`, `consul.py` i `runner.py`; różnią się nazwą i demonstracyjnym endpointem/danymi w `services.py`. Runner wiąże gniazdo TCP na porcie skonfigurowanym jako `0`, przekazuje to samo otwarte gniazdo Uvicornowi, a usługę rejestruje dopiero po uruchomieniu listenera. Każdy proces ma unikalny identyfikator instancji, rzeczywisty port i kontrolę HTTP Consula na `/health`. Przy zamknięciu FastAPI wyrejestrowuje instancję.
+Pięć backendów współdzieli `school_discovery/app.py`, `config.py`, `consul.py` i `runner.py`; API Gateway jest odrębną aplikacją w `school_discovery/gateway.py`. Runner backendów wiąże gniazdo TCP na porcie skonfigurowanym jako `0`, przekazuje to samo otwarte gniazdo Uvicornowi, a usługę rejestruje dopiero po uruchomieniu listenera. Każdy backend ma unikalny identyfikator instancji, rzeczywisty port i kontrolę HTTP Consula na `/health`. Gateway nasłuchuje na wymaganym porcie `8080`, odkrywa backendy w Consulu i nie jest wpisem backendowym w rejestrze.
 
 ## Consul
 
@@ -55,7 +56,7 @@ Uruchom wszystkie usługi bez aktywowania venv:
 .\start-all.ps1
 ```
 
-Skrypt sprawdza Consula, uruchamia procesy po kolei przez `.venv\Scripts\python.exe`, czeka na zdrową rejestrację oraz wypisuje nazwy usług, ID instancji, porty i status. Procesy działają niezależnie od okna, z którego uruchomiono skrypt. Informacje o procesach uruchomionych przez skrypt i ich logi są zapisywane w ignorowanym przez Git katalogu `.runtime\`.
+Skrypt sprawdza Consula, uruchamia procesy po kolei przez `.venv\Scripts\python.exe`, czeka na zdrową rejestrację backendów, a następnie uruchamia API Gateway i sprawdza `/health` oraz `/info` na porcie `8080`. Wypisuje nazwy usług, dynamiczne porty backendów i status Gateway. Procesy działają niezależnie od okna, z którego uruchomiono skrypt. Informacje o procesach uruchomionych przez skrypt i ich logi są zapisywane w ignorowanym przez Git katalogu `.runtime\`.
 
 Skrypt ponownie używa zdrowych instancji obsługujących `/info`. Jeżeli znajdzie starą, zdrową instancję bez `/info` (np. uruchomioną przed aktualizacją), **pozostawia ją uruchomioną** i dodaje nową instancję z aktualnym API; oba procesy mają różne ID i porty. Ponowne uruchomienie skryptu nie dodaje kolejnej instancji, jeśli aktualna jest już zdrowa.
 
@@ -65,7 +66,7 @@ Zatrzymaj wyłącznie procesy uruchomione i zapisane przez `start-all.ps1`:
 .\stop-all.ps1
 ```
 
-Skrypt wyrejestrowuje zapisane przez siebie ID instancji z Consula i zatrzymuje tylko zapisane PID-y, których linia poleceń zawiera odpowiadający im unikalny token właściciela. Nie zatrzymuje istniejącego procesu `student-service`, innych usług ani agenta Consul. Usługa uruchomiona ręcznie (poza `start-all.ps1`) jest zamykana przez `Ctrl+C` w jej własnym oknie, co uruchamia deregistrację FastAPI.
+Skrypt wyrejestrowuje zapisane przez siebie ID backendów z Consula i zatrzymuje tylko zapisane PID-y, których linia poleceń zawiera odpowiadający im unikalny token właściciela. Gateway nie jest rejestrowany w Consulu, więc nie wymaga deregistracji. Skrypt nie zatrzymuje istniejących niezarządzanych usług ani agenta Consul. Usługa uruchomiona ręcznie (poza `start-all.ps1`) jest zamykana przez `Ctrl+C` w jej własnym oknie, co uruchamia deregistrację FastAPI.
 
 Pojedynczą usługę można uruchomić ręcznie, na przykład:
 
@@ -74,6 +75,8 @@ Pojedynczą usługę można uruchomić ręcznie, na przykład:
 ```
 
 Usługa musi mieć jedną z pięciu nazw z tabeli. Port `0` pozwala systemowi operacyjnemu wybrać wolny port. Domyślny host to `127.0.0.1`; ustaw `APP_SERVICE_HOST` na adres IP osiągalny dla agenta Consul, jeśli usługi działają na różnych hostach.
+
+Klient HTTPX używany do komunikacji między usługami ma osobne limity connect, read i pool. Ustawienia `APP_HTTP_CONNECT_TIMEOUT_SECONDS`, `APP_HTTP_READ_TIMEOUT_SECONDS` i `APP_HTTP_POOL_TIMEOUT_SECONDS` są walidowane podczas startu. Consul ma odrębny `APP_CONSUL_TIMEOUT_SECONDS`.
 
 ## Health Check, awaria i failover
 
@@ -102,7 +105,7 @@ Uruchom zestaw testów i demonstracji:
 .\test-all.ps1
 ```
 
-`test-all.ps1` uruchamia testy jednostkowe, start/reuse usług, sekwencyjny test Round Robin i test awarii/odzyskania. `-SkipLiveFailover` pomija ingerujący test awarii, a `-SkipLoadBalancing` pomija sekwencyjny test obciążenia. Po teście failover wszystkie usługi pozostają uruchomione. Zatrzymanie projektu:
+`test-all.ps1` uruchamia kontrolę kompilacji, parsowanie skryptów PowerShell, testy jednostkowe, start/reuse usług z dwiema instancjami student-service, test Gateway, sekwencyjny test Round Robin i test awarii/odzyskania. `-SkipLiveFailover` pomija ingerujący test awarii, a `-SkipLoadBalancing` pomija sekwencyjny test obciążenia. Po teście failover wszystkie usługi pozostają uruchomione. Zatrzymanie projektu:
 
 ```powershell
 .\stop-all.ps1
@@ -118,6 +121,8 @@ Każda usługa udostępnia:
 - `GET /info` — `service_name`, `instance_id` i rzeczywisty `listening_port`.
 - Endpoint demonstracyjny wskazany w tabeli architektury.
 
+`student-service` udostępnia również `GET /api/students/{student_id}?class_name=...` i `POST /api/students/lookup`. Zwracają stałe, wyraźnie oznaczone dane demonstracyjne; nie ma bazy danych ani zapisu.
+
 Adres i port wszystkich zdrowych instancji można odczytać z Consula lub jego Dashboardu. Przykład odkrywania:
 
 ```powershell
@@ -126,9 +131,97 @@ Invoke-RestMethod 'http://127.0.0.1:8500/v1/health/service/student-service?passi
 
 ## Service Discovery i Round Robin
 
-`grade-service` udostępnia `GET /api/grades/student-service`. Przy każdym wywołaniu pobiera z Consula aktualne zdrowe instancje przez `GET /v1/health/service/student-service?passing=true`, sortuje je deterministycznie po ID i wybiera kolejną instancję algorytmem Round Robin. Stan selektora jest współbieżności-bezpieczny i utrzymuje się przez kolejne żądania. Gdy zestaw instancji się zmienia, wybór opiera się na aktualnym zestawie; instancje zwracane jako niezdrowe są odfiltrowywane.
+`grade-service` udostępnia `GET /api/grades/student-service`. Odkrywa zdrowe instancje przez Consul API `GET /v1/health/service/student-service?passing=true`, sortuje je deterministycznie po ID i wybiera kolejną instancję algorytmem Round Robin. Stan selektora jest współbieżności-bezpieczny i utrzymuje się przez kolejne żądania; instancje zwracane jako niezdrowe są odfiltrowywane.
 
-Wybrana instancja jest wywoływana przez współdzielony klient HTTPX na `/info`. Odpowiedź endpointu grade zawiera ID i port odczytane z odpowiedzi rzeczywistej instancji oraz liczbę zdrowych instancji widzianych w Consulu. Przy braku zdrowych instancji lub błędzie Consula endpoint zwraca HTTP 503. Jeżeli instancja zniknie albo nie odpowie po discovery, grade-service próbuje pozostałe znalezione instancje; jeśli żadne nie odpowiadają, zwraca HTTP 503. Każde żądanie wykonuje aktualne discovery — nie ma cache'u ani stałych adresów/portów.
+Wybrana instancja jest wywoływana przez współdzielony klient HTTPX na `/info`. Odpowiedź endpointu grade zawiera ID i port odczytane z odpowiedzi rzeczywistej instancji oraz liczbę zdrowych instancji widzianych w Consulu. Przy braku zdrowych instancji lub błędzie Consula endpoint zwraca HTTP 503. Jeżeli instancja zniknie albo nie odpowie po discovery, grade-service próbuje pozostałe znalezione instancje; po błędzie transportowym unieważnia cache, aby kolejne żądanie pobrało aktualny rejestr.
+
+### Cache Service Discovery
+
+Wyniki zdrowego discovery są buforowane osobno dla każdej logicznej nazwy usługi. Domyślny TTL to `2` sekundy; zmień go przez `APP_DISCOVERY_CACHE_TTL_SECONDS` w środowisku lub `.env`. Wartość `0` wyłącza cache i powoduje zapytanie do Consula przy każdym wywołaniu. Dopuszczalny zakres to `0–300` sekund.
+
+Cache używa zegara monotonicznego, współdzieli równoległe odświeżenie dla tej samej usługi i nie zapisuje wyników błędnych żądań Consula. Puste wyniki będące poprawną odpowiedzią rejestru także podlegają TTL. Round Robin wybiera spośród zdrowych instancji z bieżącego wpisu cache; dlatego zmiana stanu w Consulu może być widoczna z opóźnieniem do TTL. Błąd transportowy podczas wywołania instancji unieważnia wpis całej usługi, a następne żądanie odświeża go z Consula. Można też jawnie wywołać `ConsulClient.invalidate_discovery_cache(service_name)`; licznik invalidacji zwiększa się przy usunięciu istniejącego wpisu w ten sposób, a wygaśnięcie TTL jest liczone jako miss i odświeżenie. Cache nie wymaga Redis ani bazy danych.
+
+Każdy proces utrzymuje lokalne liczniki `cache_hits`, `cache_misses`, `cache_refreshes`, `cache_invalidations`, `consul_discovery_requests` i `cache_hit_rate`. Są one dostępne jako `GET /_internal/metrics/discovery` dopiero po włączeniu `APP_ENABLE_DEV_METRICS=true`. Konfiguracja odrzuci tę opcję, jeżeli usługa nasłuchuje na adresie innym niż loopback. Endpoint nie pokazuje ID instancji, adresów ani portów; opcja jest przeznaczona do lokalnego developmentu.
+
+## Deklaratywna komunikacja REST
+
+`StudentServiceClient` (`school_discovery/student_client.py`) udostępnia typowane metody `get_student(student_id=1, class_name="2A")` i `lookup_student(StudentLookupRequest(...))`. Klient ukrywa budowanie żądań HTTP, odkrywa `student-service` przez istniejący klient Consula i jego TTL cache, wybiera instancję przez istniejący Round Robin oraz waliduje odpowiedź Pydantic `StudentResponse`. Używa współdzielonego `httpx.AsyncClient`; aplikacja tworzy i zamyka jego pulę połączeń w lifespanie FastAPI. Klient można wstrzyknąć do `create_app`.
+
+`grade-service` udostępnia:
+
+| Metoda i ścieżka | Operacja zdalna | Parametry |
+|---|---|---|
+| `GET /api/grades/student/{student_id}?class_name=2A` | `StudentServiceClient.get_student(...)` → `GET /api/students/{student_id}` | ID w ścieżce, opcjonalny filtr `class_name` w query |
+| `POST /api/grades/student/lookup` | `StudentServiceClient.lookup_student(...)` → `POST /api/students/lookup` | JSON `student_id` i opcjonalny `class_name` |
+
+Oba endpointy zwracają obiekt `student` oraz `request_id`; identyfikator `X-Request-ID` jest przekazywany do student-service i zwracany w nagłówku odpowiedzi. Jeśli klient nie poda identyfikatora, grade-service generuje UUID. GET jest bezpiecznie ponawiany na kolejnych zdrowych instancjach po błędzie transportu lub odpowiedzi serwerowej. POST nie jest automatycznie ponawiany. Brak instancji lub błąd połączenia mapuje się na `503`, timeout odpowiedzi na `504`, downstream `400`/`404` zachowują status, błędy downstream `5xx` mapują się na `502`, a błędne dane odpowiedzi również na `502`. Szczegóły wewnętrznych wyjątków ani body błędu upstream nie są zwracane klientowi.
+
+Przykłady PowerShell. Zastąp `<GRADE_PORT>` portem dynamicznym wypisanym przez `start-all.ps1`:
+
+```powershell
+$gradeUrl = 'http://127.0.0.1:<GRADE_PORT>'
+Invoke-RestMethod "$gradeUrl/api/grades/student/1?class_name=2A" `
+  -Headers @{ 'X-Request-ID' = 'demo-request-1' }
+
+Invoke-RestMethod "$gradeUrl/api/grades/student/lookup" `
+  -Method Post `
+  -ContentType 'application/json' `
+  -Body '{"student_id":1,"class_name":"2A"}'
+```
+
+Wcześniejszy `GET /api/grades/student-service` pozostaje bezpośrednim przykładem HTTPX i zachowuje dotychczasowe Service Discovery, Round Robin oraz failover. Szczegółowe porównanie architektury obu stylów znajduje się w [POROWNANIE_KLIENTOW_HTTP.md](POROWNANIE_KLIENTOW_HTTP.md); nie przypisuje ono żadnej metodzie niezmierzonych korzyści wydajnościowych.
+
+## API Gateway
+
+Osobna aplikacja `school_discovery.gateway` udostępnia centralny punkt wejścia `http://127.0.0.1:8080`. Gateway nie jest rejestrowany w Consulu: dynamicznie odkrywa pięć logicznych usług backendowych przez istniejący `ConsulClient`, korzysta z jego cache TTL i używa istniejącego, współbieżności-bezpiecznego `RoundRobinLoadBalancer` (osobny selektor dla każdej usługi). Do wywołań backendów używa współdzielonego `httpx.AsyncClient`, zamykanego w lifespanie aplikacji.
+
+| Ścieżka Gateway | Usługa | Ścieżka backendu |
+|---|---|---|
+| `/api/students/{student_id}`, `/api/students/lookup` | `student-service` | Bez zmian (`/api/students/...`); sam prefiks `/api/students` trafia do istniejącego `/students` |
+| `/api/grades/...` | `grade-service` | Bez zmian (`/api/grades/...`); sam prefiks `/api/grades` trafia do istniejącego `/grades` |
+| `/api/schedule` i `/api/schedule/{path}` | `schedule-service` | `/lessons` dla ścieżki bazowej; dla podścieżki usuwany jest prefiks `/api/schedule` |
+| `/api/attendance` i `/api/attendance/{path}` | `attendance-service` | `/attendance` dla ścieżki bazowej; dla podścieżki usuwany jest prefiks `/api/attendance` |
+| `/api/fees` i `/api/fees/{path}` | `fee-service` | `/fees` dla ścieżki bazowej; dla podścieżki usuwany jest prefiks `/api/fees` |
+
+Mapowanie schedule, attendance i fees jest konieczne, ponieważ istniejące backendy używają tras `/lessons`, `/attendance` i `/fees`, a nie tras z prefiksem `/api`. Nie dodano nowych endpointów biznesowych do backendów. Gateway przekazuje metodę HTTP, powtarzające się parametry query, surowe body oraz nagłówki potrzebne do komunikacji (w tym `Authorization` i `X-Request-ID`); usuwa nagłówki hop-by-hop, `Host`, długość body i przychodzące `X-Forwarded-*`. Adres klienta limitowania pochodzi z połączenia TCP, a nie z dowolnego `X-Forwarded-For`.
+
+Odpowiedzi JSON zachowują status HTTP backendu, w tym 4xx i 5xx. Gateway zwraca `502` dla niepoprawnego JSON upstreamu, `503` przy braku zdrowych instancji, awarii Consula lub niedostępności backendu oraz `504` po timeoutach upstreamu. `GET`, `HEAD` i `OPTIONS` mogą ponowić próbę na kolejnej odkrytej instancji po błędzie transportowym; liczba prób jest ograniczona liczbą zdrowych instancji. Operacje `POST`, `PUT`, `PATCH` i `DELETE` nie są automatycznie ponawiane. Błąd aplikacyjny upstreamu, np. `404` lub poprawny JSON `500`, nie jest traktowany jako awaria Gateway.
+
+Middleware generuje lub propaguje bezpieczny składniowo `X-Request-ID`, mierzy czas i dodaje `X-Gateway-Duration-Ms`, `X-RateLimit-Limit` oraz `X-RateLimit-Remaining`. Log jest strukturalnym JSON-em i zawiera metodę, ścieżkę, status, czas, adres TCP klienta oraz request ID; nie zapisuje nagłówków autoryzacji ani body.
+
+`GET /health` sprawdza wyłącznie proces Gateway i pozostaje dostępny niezależnie od backendów. `GET /ready` sprawdza możliwość komunikacji z Consulem, ale nie wymaga, aby każdy backend miał zdrową instancję. `GET /info` zwraca tożsamość procesu i jest dostępny dla skryptów zarządzających. Te trzy endpointy są wyłączone z limitowania operacyjnego. Limit domyślny wynosi `30` żądań w `60` sekund na adres klienta; po przekroczeniu zwracane jest `429` i `Retry-After`. Można go zmienić przez `APP_GATEWAY_RATE_LIMIT_REQUESTS` i `APP_GATEWAY_RATE_LIMIT_WINDOW_SECONDS`. Stan limitera jest lokalny dla procesu; wdrożenie wielu instancji Gateway wymaga współdzielonego magazynu limitów (nie jest częścią tej demonstracji).
+
+Lokalny endpoint `GET /_internal/metrics` zwraca liczniki żądań i statusów HTTP, średni oraz p95 czas Gateway, próbki opóźnień (ostatnie maksymalnie 5000), cache discovery Consula, wybory instancji, awarie downstream, próby failover i timeouty puli. Jest dostępny wyłącznie dla połączeń loopback (adresu klienta TCP); nagłówek `X-Forwarded-For` nie zmienia tej decyzji. Metryki są procesowe i resetują się po restarcie Gateway; nie są zamiennikiem współdzielonego monitoringu produkcyjnego.
+
+Uruchom lub sprawdź Gateway razem z usługami:
+
+```powershell
+.\start-all.ps1 -StudentInstances 2
+.\test-gateway.ps1
+Invoke-RestMethod http://127.0.0.1:8080/health
+```
+
+`test-gateway.ps1` weryfikuje routing do pięciu backendów, student/grade GET i POST, propagację request ID, błędny student ID, oba student-service za ścieżką grade-service oraz `429`/`Retry-After`. `start-all.ps1` nie uruchomi drugiej instancji, jeśli port `8080` odpowiada już jako Gateway; procesy uruchomione przez skrypt zapisuje w `.runtime\managed-processes.json` z tokenem właściciela. Jeżeli port należy do innej aplikacji, start zakończy się błędem bez zatrzymywania tego procesu. `stop-all.ps1` zatrzymuje wyłącznie procesy z zapisanym PID-em i pasującym tokenem; nie wyrejestrowuje Gateway z Consula.
+
+## Performance i metryki
+
+Kontrolowany benchmark HTTPX uruchamia cztery scenariusze (`20`, `100`, `500` i `1000` żądań) z ograniczoną współbieżnością. Launcher `test-performance.ps1` tworzy osobny, tymczasowy Gateway na porcie `8081` (można zmienić `-Port`), z jawnym limitem `2000/60 s`, aby całe 1620 żądań testu nie zostało przypadkowo ograniczonych domyślnym limitem `30/60 s`. Zwykły Gateway na `8080` i jego konfiguracja nie są modyfikowane. Po teście launcher zatrzymuje wyłącznie proces, którego PID, token właściciela i argument uruchomieniowy pasują do procesu testowego; nieznany listener pozostawia bez zmian.
+
+```powershell
+.\test-performance.ps1 -Concurrency 25
+```
+
+Wynik JSON zawiera liczbę sukcesów i błędów, rozkład statusów, oczekiwane `429` osobno od błędów, średnią/medianę/p95/p99 opóźnienia, żądania na sekundę oraz rozkład `selectedInstanceId`. Można uruchomić surowy klient wobec Gateway, który już działa, ale wtedy jego skonfigurowany limit obowiązuje:
+
+```powershell
+.\.venv\Scripts\python.exe .\test-performance.py --base-url http://127.0.0.1:8080 --concurrency 10
+```
+
+Benchmark mierzy pełny endpoint `GET /api/grades/student-service`; jest zależny od lokalnego komputera, obciążenia i działających usług. Nie należy traktować pojedynczego pomiaru jako gwarancji wydajności produkcyjnej. `test-all.ps1 -RunPerformanceBenchmark` uruchamia go jawnie, po testach, bez zmiany zachowania domyślnego zestawu.
+
+## Scenariusz demonstracyjny Zadania 3
+
+Szczegółowy przewodnik dla prowadzącego, obejmujący start, discovery, klienta deklaratywnego, Load Balancing, rate limiting, failover, benchmark, monitoring i bezpieczne zatrzymanie, znajduje się w [DEMONSTRACJA_ZADANIE3.md](DEMONSTRACJA_ZADANIE3.md).
 
 ## Dwie instancje student-service
 
@@ -156,7 +249,25 @@ Uruchom testy jednostkowe i aplikacyjne:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Mocki HTTPX pokrywają API Consula i komunikację między usługami. Testy weryfikują filtrowanie zdrowych instancji, deterministyczny i współbieżny Round Robin, zmiany rejestru, błędy/timeouty oraz walidację metadanych zwróconych przez rzeczywistą instancję. Testy jednostkowe nie wymagają działającego agenta Consul; test live uruchamia `test-loadbalancing.ps1`.
+Mocki HTTPX pokrywają API Consula i komunikację między usługami. Testy sprawdzają cache, Round Robin, walidację modeli, metody GET/POST, parametry ścieżki/query, błędy HTTP, timeouty, failover, limitowanie współbieżnych żądań i cykl życia klientów HTTPX. Testy jednostkowe nie wymagają działającego agenta Consul. Testy Gateway można uruchomić osobno:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests\test_gateway.py
+```
+
+Osobno można uruchomić testy klienta:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests\test_student_client.py
+```
+
+Porównanie wariantu bez cache (`TTL=0`) z wariantem buforowanym można uruchomić osobno:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -s tests\test_discovery_cache.py
+```
+
+Test wypisuje rzeczywistą liczbę zapytań Consul, hit rate oraz czas dla 12 wywołań przez lokalny `MockTransport` z 2 ms symulowanego opóźnienia rejestru. Jest to pomiar testowy in-process, nie benchmark sieciowy ani wynik z działającego agenta Consul. Pozostałe testy pliku sprawdzają TTL, równoległe missy, błędne odpowiedzi, filtrowanie krytycznych instancji, unieważnienie i aktualizację po zmianie rejestru.
 
 ## Wyniki weryfikacji
 
@@ -164,6 +275,22 @@ Poniższe wyniki rozróżniają wcześniejszy raport historyczny od późniejsze
 
 - Wcześniejszy raport historyczny projektu: `49` testów pytest zakończonych powodzeniem, `20` sekwencyjnych żądań rozłożonych `10/10`, failover `10/10`, a po restarcie instancji ponownie działał Load Balancing. W jednym z wcześniejszych pomiarów Consul wykluczył instancję po `1,75 s`. Rzeczywista awaria agenta Consul nie była w tym raporcie zweryfikowana; zaliczono jedynie mockowane testy awarii i powrotu rejestru.
 - Ponowna weryfikacja podczas przygotowania publikacji: `49` testów pytest zakończonych powodzeniem, `20` żądań `10/10`, zmierzony czas wykluczenia w kontrolowanej awarii `6,84 s`, failover `10/10` do instancji ocalałej oraz odzyskanie z nowym ID i ruchem `5/5`. Wpis awarii miał status `critical` i nadal był widoczny w katalogu. Rzeczywista awaria agenta Consul nadal pozostaje **NOT VERIFIED**.
+- Zadanie 3, fazy 1–2 — wcześniejsza próba live przed kontrolowanym restartem: `90` testów pytest zakończonych powodzeniem i kontrola kompilacji Pythona. Wówczas działające procesy używały starszej wersji aplikacji i zwracały `404`; późniejsza kontrolowana weryfikacja zaktualizowanych procesów potwierdziła endpointy studenta i grade-service, dwie instancje student-service, Round Robin oraz failover.
+- Zadanie 3, faza 3 — aktualna weryfikacja API Gateway: `113` testów pytest zakończonych powodzeniem; `compileall` oraz parsowanie skryptów PowerShell zakończone powodzeniem. Live Consul zgłaszał wszystkie pięć usług jako Passing; Gateway działał na `127.0.0.1:8080`. `test-gateway.ps1` potwierdził routing do pięciu backendów, student i grade GET/POST (`200`), nieistniejącego studenta (`404`), propagację request ID, ruch przez grade-service do obu instancji student-service oraz limit `429` z `Retry-After` przy dostępnym `/health`. Dwa student-service działały na dynamicznych portach `57487` i `49252`; pozostałe porty w tej sesji: grade `61522`, schedule `61530`, attendance `61539`, fee `61545`. Test Round Robin rozłożył `20` żądań `10/10`. Kontrolowany failover wykryto w `2,60 s`, przekierowano `10/10` żądań do ocalałej instancji, a po odzyskaniu oba healthy student-service obsłużyły po `5` żądań. Consul i backendy pozostały uruchomione. Nadal pojawia się ostrzeżenie Starlette o deprecacji `httpx` w `TestClient`; zależności nie były zmieniane.
+- Zadanie 3, faza 4 — świeża weryfikacja: Python `3.12.0`, `compileall` zakończony powodzeniem, `121` testów pytest zakończonych powodzeniem, a siedem skryptów PowerShell przeszło parser składni. Wystąpiło jedno istniejące ostrzeżenie Starlette o deprecacji `httpx` w `TestClient`; zależności nie były zmieniane.
+- Live Consul zgłaszał wszystkie pięć usług jako Passing, w tym dwie instancje student-service. Przy końcowej weryfikacji dynamiczne porty wynosiły: student `59136` i `49252`, grade `61522`, schedule `61530`, attendance `61539`, fee `61545`; Gateway działał na `8080`. Po bezpiecznym odświeżeniu wyłącznie zarządzanego Gateway `GET /health`, `/ready` i loopback `/_internal/metrics` zwracały poprawne odpowiedzi. Live `test-gateway.ps1` potwierdził routing pięciu usług, GET/POST (`200`), propagację request ID, brak studenta (`404`), komunikację Gateway → grade → student oraz `429` z `Retry-After`, przy zachowanym `/health`. Round Robin po odzyskaniu rozłożył `20` żądań `10/10`.
+- Live failover: skrypt zweryfikował dokładne PID/token dla obu zdrowych instancji przed działaniem. Jedna zarządzana instancja została zatrzymana; Consul wykluczył ją z passing discovery po `8,23 s`, stan health był `critical`, a wpis pozostał w katalogu. Grade-service obsłużył `10/10` żądań przez ocalałą instancję. Odzyskanie zarejestrowało nową instancję `student-service-15a983d1-346e-4bbd-972c-8fa4eaf48d01` na dynamicznym porcie `59136`; po odzyskaniu obie instancje obsłużyły po `5` żądań. Agent Consul nie był zatrzymywany.
+- Benchmark HTTPX przez tymczasowy Gateway Phase 4: concurrency `25`, łącznie `1620` żądań, wszystkie zakończone HTTP `200`; zero błędów aplikacyjnych, infrastrukturalnych, transportowych i oczekiwanych `429`. Ruch rozłożył się równo między dwa student-service. Średnie opóźnienie obejmuje czas oczekiwania na slot współbieżności.
+
+| Żądania | Sukcesy | Błędy / 429 | Średnia ms | Mediana ms | p95 ms | p99 ms | RPS | Podział instancji |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 20 | 20 | 0 / 0 | 130,828 | 133,116 | 166,215 | 168,569 | 111,037 | 10 / 10 |
+| 100 | 100 | 0 / 0 | 433,802 | 438,238 | 746,365 | 763,026 | 125,450 | 50 / 50 |
+| 500 | 500 | 0 / 0 | 1962,512 | 1944,646 | 3782,202 | 3906,743 | 126,479 | 250 / 250 |
+| 1000 | 1000 | 0 / 0 | 3842,851 | 3809,322 | 7238,155 | 7509,384 | 131,816 | 500 / 500 |
+
+- Migawka metryk działającego Gateway po testach: `38` żądań, statusy `200=36`, `404=1`, `429=1`, średnia `7,046 ms`, p95 `14,112 ms`, discovery cache `25` hitów i `6` missów. Liczniki wyboru obejmowały obie zdrowe instancje student-service; w tej migawce nie odnotowano downstream failures ani prób failover. Benchmark to pojedynczy lokalny pomiar zależny od maszyny, a nie gwarancja produkcyjnej przepustowości.
+- Ograniczenia weryfikacji: odpowiedź downstream `500` i mapowanie awarii/timeoutów zweryfikowano przez mockowane testy jednostkowe; celowego live HTTP `500` nie wstrzykiwano. Rzeczywista niedostępność współdzielonego agenta Consul pozostaje **NOT VERIFIED**. Żaden wynik wcześniejszych faz nie jest traktowany jako wynik bieżącego benchmarku.
 
 Wyniki są dowodem z konkretnych wykonań, a nie gwarancją czasu detekcji na innym środowisku. Samo opublikowanie repozytorium nie oznacza ponownego wykonania tych testów.
 
@@ -176,9 +303,11 @@ school_discovery/
 ├── consul.py
 ├── health_monitor.py
 ├── load_balancer.py
+├── schemas.py
 ├── process_ownership.py
 ├── runner.py
-└── services.py
+├── services.py
+└── student_client.py
 tests/
 ├── test_config.py
 ├── test_consul.py
@@ -186,13 +315,16 @@ tests/
 ├── test_load_balancer.py
 ├── test_process_ownership.py
 ├── test_service_discovery_endpoint.py
-└── test_services.py
+├── test_services.py
+├── test_discovery_cache.py
+└── test_student_client.py
 start-all.ps1
 stop-all.ps1
 test-loadbalancing.ps1
 test-failover.ps1
 test-all.ps1
 DEMONSTRACJA_ZADANIE2.md
+POROWNANIE_KLIENTOW_HTTP.md
 requirements.txt
 .env.example
 ```
@@ -201,6 +333,6 @@ requirements.txt
 
 - Dane domenowe są przykładowe i przechowywane w kodzie; nie ma bazy danych ani logiki biznesowej.
 - Round Robin działa w pamięci pojedynczego procesu grade-service; nie koordynuje stanu między wieloma instancjami grade-service.
-- Wywołanie downstream ma ograniczony timeout, ale nie ma cache'u discovery ani Circuit Breakera.
+- Cache discovery jest lokalny dla procesu i może utrzymywać stan zdrowia do końca skonfigurowanego TTL; transport failure natychmiast go unieważnia. Nie ma Circuit Breakera.
 - Consul outage sprawdzany jest automatycznie przez mocki; niedostępność rzeczywistego agenta nie jest celowo wymuszana automatycznie, aby nie zatrzymać współdzielonego procesu.
 - Testy automatyczne używają mocków i same nie dowodzą dostępności Consula; live status należy sprawdzić w Consul Dashboard lub przez API.

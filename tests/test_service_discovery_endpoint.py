@@ -368,3 +368,70 @@ def test_mismatched_downstream_metadata_is_not_fabricated() -> None:
         asyncio.run(consul._client.aclose())
 
     assert response.status_code == 503
+
+
+def test_cached_discovery_invalidates_stale_instance_and_fails_over() -> None:
+    registry = [
+        registry_entry("student-a-stale", 8101),
+        registry_entry("student-b-healthy", 8102),
+    ]
+    consul_requests = 0
+
+    def consul_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal consul_requests
+        if request.url.path == "/v1/health/service/student-service":
+            consul_requests += 1
+            return httpx.Response(200, json=registry)
+        return httpx.Response(200)
+
+    def downstream(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8101:
+            registry[:] = [registry_entry("student-b-healthy", 8102)]
+            raise httpx.ConnectError("stale cached endpoint", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "service_name": "student-service",
+                "instance_id": "student-b-healthy",
+                "listening_port": 8102,
+            },
+        )
+
+    consul_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(consul_handler)
+    )
+    consul = ConsulClient(
+        "http://consul.test:8500",
+        client=consul_http,
+        discovery_cache_ttl_seconds=30,
+    )
+    service_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(downstream)
+    )
+    app = create_app(
+        Settings(_env_file=None, service_name="grade-service"),
+        consul_client=consul,
+        service_http_client=service_http,
+    )
+    try:
+        with TestClient(app) as client:
+            failed_instance_response = client.get(
+                "/api/grades/student-service"
+            )
+            after_invalidation_response = client.get(
+                "/api/grades/student-service"
+            )
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    assert failed_instance_response.status_code == 200
+    assert failed_instance_response.json()["selectedInstanceId"] == (
+        "student-b-healthy"
+    )
+    assert after_invalidation_response.status_code == 200
+    assert after_invalidation_response.json()["selectedInstanceId"] == (
+        "student-b-healthy"
+    )
+    assert consul_requests == 2
+    assert consul.discovery_metrics()["cache_invalidations"] == 1

@@ -48,7 +48,10 @@ foreach ($record in @($savedState.instances)) {
     }
 
     $recordHadError = $false
-    if (-not [string]::IsNullOrWhiteSpace([string]$record.instanceId)) {
+    if (
+        $record.consulRegistered -ne $false -and
+        -not [string]::IsNullOrWhiteSpace([string]$record.instanceId)
+    ) {
         try {
             $escapedId = [uri]::EscapeDataString([string]$record.instanceId)
             Invoke-RestMethod `

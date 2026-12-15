@@ -140,6 +140,15 @@ def main() -> None:
         ),
         consul_url=base_settings.consul_url,
         consul_timeout_seconds=base_settings.consul_timeout_seconds,
+        discovery_cache_ttl_seconds=base_settings.discovery_cache_ttl_seconds,
+        http_connect_timeout_seconds=base_settings.http_connect_timeout_seconds,
+        http_read_timeout_seconds=base_settings.http_read_timeout_seconds,
+        http_pool_timeout_seconds=base_settings.http_pool_timeout_seconds,
+        gateway_rate_limit_requests=base_settings.gateway_rate_limit_requests,
+        gateway_rate_limit_window_seconds=(
+            base_settings.gateway_rate_limit_window_seconds
+        ),
+        enable_dev_metrics=base_settings.enable_dev_metrics,
         health_check_interval=base_settings.health_check_interval,
         health_check_timeout=base_settings.health_check_timeout,
         health_check_deregister_after=base_settings.health_check_deregister_after,

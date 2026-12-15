@@ -47,6 +47,38 @@ def test_info_is_unavailable_until_listener_port_is_set() -> None:
     assert response.status_code == 503
 
 
+def test_development_metrics_are_disabled_by_default() -> None:
+    app = create_app(Settings(_env_file=None, service_name="grade-service"))
+
+    with TestClient(app) as client:
+        response = client.get("/_internal/metrics/discovery")
+
+    assert response.status_code == 404
+
+
+def test_development_metrics_expose_only_aggregate_counters() -> None:
+    app = create_app(
+        Settings(
+            _env_file=None,
+            service_name="grade-service",
+            enable_dev_metrics=True,
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/_internal/metrics/discovery")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "cache_refreshes": 0,
+        "cache_invalidations": 0,
+        "consul_discovery_requests": 0,
+        "cache_hit_rate": 0.0,
+    }
+
+
 def test_each_instance_gets_a_unique_id_and_dynamic_port() -> None:
     first_app = create_app(Settings(_env_file=None, service_name="student-service"))
     second_app = create_app(Settings(_env_file=None, service_name="student-service"))
