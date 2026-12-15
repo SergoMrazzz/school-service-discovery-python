@@ -12,6 +12,9 @@ $RuntimeDirectory = Join-Path $ProjectRoot '.runtime'
 $LogDirectory = Join-Path $RuntimeDirectory 'logs'
 $StatePath = Join-Path $RuntimeDirectory 'managed-processes.json'
 $ServiceNames = @('student-service', 'grade-service', 'schedule-service', 'attendance-service', 'fee-service')
+$GatewayServiceName = 'api-gateway'
+$GatewayHost = '127.0.0.1'
+$GatewayPort = 8080
 $Mutex = New-Object System.Threading.Mutex($false, 'Local\SchoolDiscoveryStartAll')
 
 function Get-ConsulAddress {
@@ -114,6 +117,82 @@ function Get-TokenProcesses {
     )
 }
 
+function Get-GatewayInfo {
+    param(
+        [switch]$AllowUnavailable,
+        [switch]$AllowStarting
+    )
+
+    $probe = New-Object System.Net.Sockets.TcpClient
+    try {
+        $probe.Connect($GatewayHost, $GatewayPort)
+    }
+    catch {
+        $baseException = $_.Exception.GetBaseException()
+        if (
+            ($AllowUnavailable -or $AllowStarting) -and
+            $baseException -is [System.Net.Sockets.SocketException] -and
+            $baseException.SocketErrorCode -eq
+                [System.Net.Sockets.SocketError]::ConnectionRefused
+        ) {
+            return $null
+        }
+        throw
+    }
+    finally {
+        $probe.Close()
+    }
+
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(2)
+    try {
+        $healthResponse = $client.GetAsync(
+            "http://${GatewayHost}:$GatewayPort/health"
+        ).GetAwaiter().GetResult()
+        if (-not $healthResponse.IsSuccessStatusCode) {
+            throw "Port $GatewayPort returned HTTP $([int]$healthResponse.StatusCode) for /health."
+        }
+        $health = $healthResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult() |
+            ConvertFrom-Json
+        if ([string]$health.service -ne $GatewayServiceName) {
+            throw "Port $GatewayPort is occupied by a different HTTP application."
+        }
+        $infoResponse = $client.GetAsync(
+            "http://${GatewayHost}:$GatewayPort/info"
+        ).GetAwaiter().GetResult()
+        if (-not $infoResponse.IsSuccessStatusCode) {
+            throw "Gateway /info returned HTTP $([int]$infoResponse.StatusCode)."
+        }
+        $info = $infoResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult() |
+            ConvertFrom-Json
+        if (
+            [string]$info.service_name -ne $GatewayServiceName -or
+            [string]::IsNullOrWhiteSpace([string]$info.instance_id) -or
+            [int]$info.listening_port -ne $GatewayPort
+        ) {
+            throw 'The API Gateway /info response did not match its listener.'
+        }
+        return $info
+    }
+    catch {
+        $baseException = $_.Exception.GetBaseException()
+        if (
+            $AllowStarting -and
+            $baseException -is [System.Threading.Tasks.TaskCanceledException]
+        ) {
+            return $null
+        }
+        throw
+    }
+    finally {
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
 try {
     if (-not $Mutex.WaitOne(0)) {
         throw 'Another start-all.ps1 invocation is already running.'
@@ -146,6 +225,7 @@ try {
                 [void]$managedRecords.Add($record)
             }
         }
+
     }
 
     Write-Output 'Consul is reachable. Starting/reusing school services in order.'
@@ -251,6 +331,118 @@ try {
         )
         $readyInstances += $registeredInstance
         }
+    }
+
+    $gatewayRecord = @(
+        $managedRecords |
+            Where-Object { $_.serviceName -eq $GatewayServiceName }
+    ) | Select-Object -First 1
+    $gatewayInfo = Get-GatewayInfo -AllowUnavailable
+    if ($null -ne $gatewayInfo) {
+        $ownedGateway = $false
+        if (
+            $null -ne $gatewayRecord -and
+            -not [string]::IsNullOrWhiteSpace([string]$gatewayRecord.ownerToken)
+        ) {
+            $gatewayProcesses = @(
+                Get-TokenProcesses ([string]$gatewayRecord.ownerToken)
+            )
+            if ($gatewayProcesses.Count -gt 0) {
+                $gatewayRecord.processIds = @(
+                    $gatewayProcesses | ForEach-Object { [int]$_.ProcessId }
+                )
+                $gatewayRecord.port = $GatewayPort
+                Write-ManagedState @($managedRecords)
+                $ownedGateway = $true
+            }
+        }
+        $ownershipLabel = 'pre-existing, not managed by this script'
+        if ($ownedGateway) {
+            $ownershipLabel = 'reused'
+        }
+        Write-Output (
+            '{0} | instance={1} | port={2} | status=Ready ({3})' -f
+            $GatewayServiceName, $gatewayInfo.instance_id, $GatewayPort,
+            $ownershipLabel
+        )
+    }
+    else {
+        if (
+            $null -ne $gatewayRecord -and
+            -not [string]::IsNullOrWhiteSpace([string]$gatewayRecord.ownerToken)
+        ) {
+            $existingGatewayProcesses = @(
+                Get-TokenProcesses ([string]$gatewayRecord.ownerToken)
+            )
+            if ($existingGatewayProcesses.Count -gt 0) {
+                throw 'api-gateway is already project-managed but is not ready; refusing to start a duplicate.'
+            }
+            [void]$managedRecords.Remove($gatewayRecord)
+            $gatewayRecord = $null
+            Write-ManagedState @($managedRecords)
+        }
+
+        $token = [guid]::NewGuid().ToString('N')
+        $stdoutPath = Join-Path $LogDirectory "$GatewayServiceName-$token.out.log"
+        $stderrPath = Join-Path $LogDirectory "$GatewayServiceName-$token.err.log"
+        $arguments = '-m school_discovery.gateway --service-name api-gateway --host 127.0.0.1 --port 8080 --process-token {0}' -f $token
+        $process = Start-Process `
+            -FilePath $Python `
+            -ArgumentList $arguments `
+            -WorkingDirectory $ProjectRoot `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath `
+            -PassThru
+
+        $gatewayRecord = [pscustomobject]@{
+            serviceName = $GatewayServiceName
+            instanceId = $null
+            port = $GatewayPort
+            ownerToken = $token
+            rootProcessId = [int]$process.Id
+            processIds = @([int]$process.Id)
+            startedUtc = (Get-Date).ToUniversalTime().ToString('o')
+            stdout = $stdoutPath
+            stderr = $stderrPath
+            consulRegistered = $false
+        }
+        [void]$managedRecords.Add($gatewayRecord)
+        Write-ManagedState @($managedRecords)
+
+        $deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
+        $gatewayInfo = $null
+        do {
+            $gatewayProcesses = @(Get-TokenProcesses $token)
+            if ($gatewayProcesses.Count -gt 0) {
+                $gatewayRecord.processIds = @(
+                    $gatewayProcesses | ForEach-Object { [int]$_.ProcessId }
+                )
+                if ($gatewayRecord.processIds -notcontains [int]$process.Id) {
+                    $gatewayRecord.processIds += [int]$process.Id
+                }
+                Write-ManagedState @($managedRecords)
+            }
+            $gatewayInfo = Get-GatewayInfo -AllowUnavailable -AllowStarting
+            if ($null -ne $gatewayInfo -or $gatewayProcesses.Count -eq 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        } while ((Get-Date) -lt $deadline)
+
+        if ($null -eq $gatewayInfo) {
+            foreach ($ownedProcess in @(Get-TokenProcesses $token)) {
+                Stop-Process -Id ([int]$ownedProcess.ProcessId) -Force -ErrorAction SilentlyContinue
+            }
+            [void]$managedRecords.Remove($gatewayRecord)
+            Write-ManagedState @($managedRecords)
+            throw "Could not start api-gateway on port $GatewayPort. See logs: $stderrPath"
+        }
+
+        Write-Output (
+            '{0} | instance={1} | port={2} | status=Ready (started)' -f
+            $GatewayServiceName, $gatewayInfo.instance_id, $GatewayPort
+        )
     }
 }
 finally {

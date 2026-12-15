@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from school_discovery.schemas import StudentResponse
+
 
 @dataclass(frozen=True)
 class ServiceDefinition:
@@ -72,5 +74,23 @@ SERVICE_DEFINITIONS: dict[str, ServiceDefinition] = {
                 "example": True,
             },
         ),
+    ),
+}
+
+
+SAMPLE_STUDENTS: dict[int, StudentResponse] = {
+    1: StudentResponse(
+        student_id=1,
+        first_name="Anna",
+        last_name="Kowalska",
+        class_name="2A",
+        example=True,
+    ),
+    2: StudentResponse(
+        student_id=2,
+        first_name="Jan",
+        last_name="Nowak",
+        class_name="3B",
+        example=True,
     ),
 }

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Annotated, AsyncIterator
+from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
 
 from school_discovery.config import Settings
 from school_discovery.consul import (
@@ -13,13 +15,23 @@ from school_discovery.consul import (
     create_instance_id,
 )
 from school_discovery.load_balancer import RoundRobinLoadBalancer
-from school_discovery.services import SERVICE_DEFINITIONS
+from school_discovery.schemas import (
+    GradeStudentResponse,
+    StudentLookupRequest,
+    StudentResponse,
+)
+from school_discovery.services import SAMPLE_STUDENTS, SERVICE_DEFINITIONS
+from school_discovery.student_client import (
+    StudentServiceClient,
+    StudentServiceClientError,
+)
 
 
 def create_app(
     settings: Settings,
     consul_client: ConsulClient | None = None,
     service_http_client: httpx.AsyncClient | None = None,
+    student_service_client: StudentServiceClient | None = None,
 ) -> FastAPI:
     try:
         definition = SERVICE_DEFINITIONS[settings.service_name]
@@ -35,13 +47,26 @@ def create_app(
         client = consul_client or ConsulClient(
             str(settings.consul_url),
             settings.consul_timeout_seconds,
+            discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
         )
         app.state.consul_client = client
         downstream_client = service_http_client or httpx.AsyncClient(
-            timeout=settings.consul_timeout_seconds
+            timeout=httpx.Timeout(
+                connect=settings.http_connect_timeout_seconds,
+                read=settings.http_read_timeout_seconds,
+                write=settings.http_read_timeout_seconds,
+                pool=settings.http_pool_timeout_seconds,
+            )
         )
         app.state.service_http_client = downstream_client
         app.state.round_robin = RoundRobinLoadBalancer()
+        app.state.student_service_client = student_service_client or (
+            StudentServiceClient(
+                client,
+                downstream_client,
+                app.state.round_robin,
+            )
+        )
         app.state.service_id = None
         try:
             yield
@@ -77,6 +102,12 @@ def create_app(
             "listening_port": listening_port,
         }
 
+    if settings.enable_dev_metrics:
+
+        @app.get("/_internal/metrics/discovery", include_in_schema=False)
+        async def discovery_metrics(request: Request) -> dict[str, int | float]:
+            return request.app.state.consul_client.discovery_metrics()
+
     @app.get(definition.endpoint)
     async def example_data() -> dict[str, object]:
         return {
@@ -84,6 +115,38 @@ def create_app(
             "example": True,
             "items": list(definition.data),
         }
+
+    if settings.service_name == "student-service":
+
+        @app.get("/api/students/{student_id}", response_model=StudentResponse)
+        async def get_student(
+            request: Request,
+            response: Response,
+            student_id: Annotated[int, Path(gt=0)],
+            class_name: Annotated[str | None, Query(min_length=1)] = None,
+        ) -> StudentResponse:
+            response.headers["X-Request-ID"] = _request_id(request)
+            student = SAMPLE_STUDENTS.get(student_id)
+            if student is None or (
+                class_name is not None and student.class_name != class_name
+            ):
+                raise HTTPException(status_code=404, detail="Student not found")
+            return student
+
+        @app.post("/api/students/lookup", response_model=StudentResponse)
+        async def lookup_student(
+            lookup: StudentLookupRequest,
+            request: Request,
+            response: Response,
+        ) -> StudentResponse:
+            response.headers["X-Request-ID"] = _request_id(request)
+            student = SAMPLE_STUDENTS.get(lookup.student_id)
+            if student is None or (
+                lookup.class_name is not None
+                and student.class_name != lookup.class_name
+            ):
+                raise HTTPException(status_code=404, detail="Student not found")
+            return student
 
     if settings.service_name == "grade-service":
 
@@ -143,6 +206,10 @@ def create_app(
                         "healthyInstanceCount": len(instances),
                     }
                 except (httpx.HTTPError, ValueError, TypeError) as exc:
+                    if isinstance(exc, httpx.TransportError):
+                        await request.app.state.consul_client.invalidate_discovery_cache(
+                            "student-service"
+                        )
                     failed_ids.add(selected.service_id)
                     last_error = exc
 
@@ -151,7 +218,64 @@ def create_app(
                 detail=f"All discovered student-service instances failed: {last_error}",
             ) from last_error
 
+        @app.get(
+            "/api/grades/student/{student_id}",
+            response_model=GradeStudentResponse,
+        )
+        async def grade_student(
+            request: Request,
+            response: Response,
+            student_id: Annotated[int, Path(gt=0)],
+            class_name: Annotated[str | None, Query(min_length=1)] = None,
+        ) -> GradeStudentResponse:
+            trace_id = _request_id(request)
+            response.headers["X-Request-ID"] = trace_id
+            try:
+                student = await request.app.state.student_service_client.get_student(
+                    student_id,
+                    class_name=class_name,
+                    request_id=trace_id,
+                )
+            except StudentServiceClientError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=str(exc),
+                ) from exc
+            return GradeStudentResponse(request_id=trace_id, student=student)
+
+        @app.post(
+            "/api/grades/student/lookup",
+            response_model=GradeStudentResponse,
+        )
+        async def grade_student_lookup(
+            lookup: StudentLookupRequest,
+            request: Request,
+            response: Response,
+        ) -> GradeStudentResponse:
+            trace_id = _request_id(request)
+            response.headers["X-Request-ID"] = trace_id
+            try:
+                student = (
+                    await request.app.state.student_service_client.lookup_student(
+                        lookup,
+                        request_id=trace_id,
+                    )
+                )
+            except StudentServiceClientError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=str(exc),
+                ) from exc
+            return GradeStudentResponse(request_id=trace_id, student=student)
+
     return app
+
+
+def _request_id(request: Request) -> str:
+    candidate = request.headers.get("X-Request-ID", "")
+    if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", candidate) is None:
+        return str(uuid4())
+    return candidate
 
 
 def _parse_student_info(value: object) -> dict[str, str | int]:
