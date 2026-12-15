@@ -30,6 +30,10 @@ try {
         'test-loadbalancing.ps1',
         'test-failover.ps1',
         'test-performance.ps1',
+        'test-circuit-breaker.ps1',
+        'test-retry.ps1',
+        'test-fallback.ps1',
+        'test-resilience.ps1',
         'test-all.ps1'
     )) {
         $parseErrors = @()
@@ -50,6 +54,12 @@ try {
     & $Python -m pytest -q
     if ($LASTEXITCODE -ne 0) {
         throw "pytest failed with exit code $LASTEXITCODE"
+    }
+
+    Write-Output '== Deterministic Circuit Breaker, Retry and Fallback scenarios =='
+    & $Python -m school_discovery.resilience_demo --scenario all
+    if ($LASTEXITCODE -ne 0) {
+        throw "resilience_demo failed with exit code $LASTEXITCODE"
     }
 
     Write-Output '== Start or reuse services: two student-service instances =='

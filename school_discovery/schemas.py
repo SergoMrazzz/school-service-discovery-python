@@ -19,3 +19,8 @@ class StudentLookupRequest(BaseModel):
 class GradeStudentResponse(BaseModel):
     request_id: str
     student: StudentResponse
+    degraded: bool | None = None
+    fallback_used: bool | None = None
+    source: str | None = None
+    reason: str | None = None
+    cache_age_seconds: float | None = None

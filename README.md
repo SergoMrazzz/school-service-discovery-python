@@ -1,6 +1,6 @@
 # System szkolny — Service Discovery, komunikacja REST i API Gateway
 
-Projekt **Zadanie 2 — Service Discovery** oraz **Zadanie 3 — Load Balancing, RPC i API Gateway** z przedmiotu **Systemy rozproszone** na Politechnice Koszalińskiej. Wariant: **System Szkolny**. Zgodnie ze zgodą prowadzącego, usługi są zaimplementowane w Pythonie, FastAPI i HashiCorp Consul. Zadanie 3 obejmuje cache discovery, deklaratywnego klienta REST oraz osobną aplikację API Gateway.
+Projekt **Zadanie 2 — Service Discovery**, **Zadanie 3 — Load Balancing, RPC i API Gateway** oraz **Zadanie 4 — Odporność na awarie** z przedmiotu **Systemy rozproszone** na Politechnice Koszalińskiej. Wariant: **System Szkolny**. Zgodnie ze zgodą prowadzącego, usługi są zaimplementowane w Pythonie, FastAPI i HashiCorp Consul. Zadanie 4 dodaje asynchroniczne odpowiedniki wzorców Circuit Breaker, Retry i Fallback.
 
 - Indeks studenta: `19848`
 - Stos: Python 3.12, FastAPI, Uvicorn, HTTPX, HashiCorp Consul, pytest, Windows PowerShell
@@ -105,13 +105,40 @@ Uruchom zestaw testów i demonstracji:
 .\test-all.ps1
 ```
 
-`test-all.ps1` uruchamia kontrolę kompilacji, parsowanie skryptów PowerShell, testy jednostkowe, start/reuse usług z dwiema instancjami student-service, test Gateway, sekwencyjny test Round Robin i test awarii/odzyskania. `-SkipLiveFailover` pomija ingerujący test awarii, a `-SkipLoadBalancing` pomija sekwencyjny test obciążenia. Po teście failover wszystkie usługi pozostają uruchomione. Zatrzymanie projektu:
+`test-all.ps1` uruchamia kontrolę kompilacji, parsowanie skryptów PowerShell, testy jednostkowe, deterministyczne demonstracje odporności, start/reuse usług z dwiema instancjami student-service, test Gateway, sekwencyjny test Round Robin i test awarii/odzyskania. `-SkipLiveFailover` pomija ingerujący test awarii, a `-SkipLoadBalancing` pomija sekwencyjny test obciążenia. Po teście failover wszystkie usługi pozostają uruchomione. Zatrzymanie projektu:
 
 ```powershell
 .\stop-all.ps1
 ```
 
 Jednostkowe testy awarii i powrotu rejestru używają kontrolowanych mocków HTTPX. **Rzeczywista niedostępność agenta Consul nie jest symulowana przez `test-all.ps1`**: agent może być współdzielony lub uruchomiony poza projektem, więc skrypty go nie zatrzymują. Weryfikacja live outage jest oznaczana jako NOT VERIFIED, dopóki użytkownik nie przeprowadzi jej w odizolowanym środowisku.
+
+## Zadanie 4 — Circuit Breaker, Retry i Fallback
+
+`grade-service:student-service` ma własny Circuit Breaker i politykę Retry; API Gateway utrzymuje oddzielne polityki dla każdego logicznego backendu. Circuit Breaker obejmuje jedną logiczną operację, wewnątrz której Retry wykonuje ograniczone próby, a klient może przełączyć się między zdrowymi instancjami. Na każdym hopie górną granicą prób HTTP jest `RETRY_MAX_ATTEMPTS × liczba zdrowych instancji`; Gateway i grade-service są osobnymi callerami i mają osobne, ograniczone polityki. Błąd jednej instancji nie zwiększa wyniku błędu logicznego, jeśli failover lub retry zakończy się powodzeniem. Circuit Breaker liczy tylko końcowy wynik operacji; błędy infrastrukturalne (transport, timeout oraz statusy 5xx) są błędami, a odpowiedzi aplikacyjne 4xx nie są. Odrzucone wywołanie w stanie OPEN nie jest liczone jako nowe wywołanie downstream.
+
+Retry jest ograniczone czasem operacji i liczbą prób. `APP_RETRY_MAX_ATTEMPTS` obejmuje pierwszą próbę; opóźnienie rośnie wykładniczo od `APP_RETRY_INITIAL_DELAY_SECONDS` do `APP_RETRY_MAX_DELAY_SECONDS`. Automatyczne ponawianie dotyczy bezpiecznych metod odczytu i błędów przejściowych 502/503/504. POST nie jest ponawiany. Identyczny request ID jest przekazywany przez wszystkie próby.
+
+`GET /api/grades/student/{student_id}` może zwrócić ostatnią poprawną, typowaną odpowiedź z ograniczonego cache tylko po awarii infrastruktury. Wtedy odpowiedź zawiera `degraded`, `fallback_used`, `source`, `reason`, `cache_age_seconds` oraz `request_id`. 404 pozostaje 404; bez cache awaria zwraca 503 lub 504; nieudane POST nie jest raportowane jako sukces. API Gateway ma osobny cache odpowiedzi GET dla tras student/grade; pomija żądania z nagłówkiem Authorization i jawnie oznacza odpowiedź zdegradowaną.
+
+Zmienne `APP_CIRCUIT_BREAKER_*`, `APP_RETRY_*`, `APP_RESILIENCE_OPERATION_TIMEOUT_SECONDS` oraz `APP_FALLBACK_CACHE_*` z `.env.example` są walidowane przy starcie. Metryki Gateway są pod `GET http://127.0.0.1:8080/_internal/metrics/resilience`; dla `grade-service` można je włączyć ustawiając `APP_ENABLE_DEV_METRICS=true`, wtedy endpoint jest dostępny na dynamicznym porcie grade-service. Endpointy metryk działają wyłącznie dla połączeń loopback. Liczniki są lokalne dla procesu i nie są trwałym systemem monitoringu.
+
+Deterministyczne scenariusze jednostkowe nie zatrzymują Consula ani nie dodają endpointu do wstrzykiwania awarii. Uruchom je przez:
+
+```powershell
+.\test-circuit-breaker.ps1
+.\test-retry.ps1
+.\test-fallback.ps1
+.\test-resilience.ps1
+```
+
+Kompletna demonstracja in-process wypisująca zmierzone opóźnienia i liczniki:
+
+```powershell
+.\.venv\Scripts\python.exe -m school_discovery.resilience_demo --scenario all
+```
+
+Zestaw wykorzystuje kontrolowany transport HTTPX, jawnie skonfigurowany wyłącznie w testach. Nie udostępnia publicznego endpointu do wstrzykiwania awarii.
 
 ## REST API
 
@@ -299,13 +326,20 @@ Wyniki są dowodem z konkretnych wykonań, a nie gwarancją czasu detekcji na in
 ```text
 school_discovery/
 ├── app.py
+├── circuit_breaker.py
 ├── config.py
 ├── consul.py
+├── fallback.py
+├── fault_injection.py
+├── gateway.py
 ├── health_monitor.py
 ├── load_balancer.py
-├── schemas.py
 ├── process_ownership.py
+├── resilience_demo.py
+├── resilience_metrics.py
+├── retry.py
 ├── runner.py
+├── schemas.py
 ├── services.py
 └── student_client.py
 tests/
@@ -317,12 +351,22 @@ tests/
 ├── test_service_discovery_endpoint.py
 ├── test_services.py
 ├── test_discovery_cache.py
-└── test_student_client.py
+├── test_student_client.py
+├── test_circuit_breaker.py
+├── test_retry.py
+├── test_fallback.py
+└── test_fault_injection.py
 start-all.ps1
 stop-all.ps1
 test-loadbalancing.ps1
 test-failover.ps1
+test-circuit-breaker.ps1
+test-retry.ps1
+test-fallback.ps1
+test-resilience.ps1
 test-all.ps1
+DEMONSTRACJA_ZADANIE4.md
+RAPORT_TESTOW_ZADANIE4.md
 DEMONSTRACJA_ZADANIE2.md
 POROWNANIE_KLIENTOW_HTTP.md
 requirements.txt
@@ -333,6 +377,6 @@ requirements.txt
 
 - Dane domenowe są przykładowe i przechowywane w kodzie; nie ma bazy danych ani logiki biznesowej.
 - Round Robin działa w pamięci pojedynczego procesu grade-service; nie koordynuje stanu między wieloma instancjami grade-service.
-- Cache discovery jest lokalny dla procesu i może utrzymywać stan zdrowia do końca skonfigurowanego TTL; transport failure natychmiast go unieważnia. Nie ma Circuit Breakera.
+- Cache discovery jest lokalny dla procesu i może utrzymywać stan zdrowia do końca skonfigurowanego TTL; transport failure natychmiast go unieważnia. Circuit Breaker i cache last-known-good to osobne mechanizmy z odrębnymi celami.
 - Consul outage sprawdzany jest automatycznie przez mocki; niedostępność rzeczywistego agenta nie jest celowo wymuszana automatycznie, aby nie zatrzymać współdzielonego procesu.
 - Testy automatyczne używają mocków i same nie dowodzą dostępności Consula; live status należy sprawdzić w Consul Dashboard lub przez API.

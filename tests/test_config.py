@@ -37,6 +37,34 @@ def test_configuration_reads_environment_variables(monkeypatch: pytest.MonkeyPat
     assert settings.gateway_rate_limit_window_seconds == 90
 
 
+def test_resilience_configuration_defaults_and_environment_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = Settings(_env_file=None)
+    assert defaults.circuit_breaker_enabled is True
+    assert defaults.circuit_breaker_failure_rate_threshold == 50
+    assert defaults.circuit_breaker_sliding_window_size == 10
+    assert defaults.circuit_breaker_minimum_calls == 5
+    assert defaults.circuit_breaker_open_duration_seconds == 10
+    assert defaults.circuit_breaker_half_open_max_calls == 2
+    assert defaults.retry_enabled is True
+    assert defaults.retry_max_attempts == 3
+    assert defaults.retry_initial_delay_seconds == 0.2
+    assert defaults.retry_backoff_multiplier == 2
+    assert defaults.retry_max_delay_seconds == 2
+
+    monkeypatch.setenv("CIRCUIT_BREAKER_ENABLED", "false")
+    monkeypatch.setenv("APP_CIRCUIT_BREAKER_MINIMUM_CALLS", "3")
+    monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "4")
+    monkeypatch.setenv("APP_RETRY_MAX_DELAY_SECONDS", "1.5")
+    configured = Settings(_env_file=None)
+
+    assert configured.circuit_breaker_enabled is False
+    assert configured.circuit_breaker_minimum_calls == 3
+    assert configured.retry_max_attempts == 4
+    assert configured.retry_max_delay_seconds == 1.5
+
+
 def test_health_check_settings_are_configurable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -69,6 +97,25 @@ def test_health_check_settings_are_configurable(
             {"gateway_rate_limit_window_seconds": float("inf")},
             "gateway_rate_limit_window_seconds",
         ),
+        (
+            {
+                "circuit_breaker_sliding_window_size": 2,
+                "circuit_breaker_minimum_calls": 3,
+            },
+            "minimum_calls",
+        ),
+        (
+            {
+                "retry_initial_delay_seconds": 2.0,
+                "retry_max_delay_seconds": 1.0,
+            },
+            "initial_delay_seconds",
+        ),
+        (
+            {"circuit_breaker_failure_rate_threshold": 0},
+            "CIRCUIT_BREAKER_FAILURE_RATE_THRESHOLD",
+        ),
+        ({"retry_max_attempts": 0}, "RETRY_MAX_ATTEMPTS"),
     ],
 )
 def test_invalid_configuration_is_rejected(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator
@@ -65,6 +66,7 @@ def create_app(
                 client,
                 downstream_client,
                 app.state.round_robin,
+                settings=settings,
             )
         )
         app.state.service_id = None
@@ -107,6 +109,19 @@ def create_app(
         @app.get("/_internal/metrics/discovery", include_in_schema=False)
         async def discovery_metrics(request: Request) -> dict[str, int | float]:
             return request.app.state.consul_client.discovery_metrics()
+
+        if settings.service_name == "grade-service":
+
+            @app.get("/_internal/metrics/resilience", include_in_schema=False)
+            async def grade_resilience_metrics(request: Request) -> dict[str, object]:
+                client_host = request.client.host if request.client else ""
+                try:
+                    loopback = ipaddress.ip_address(client_host).is_loopback
+                except ValueError:
+                    loopback = False
+                if not loopback:
+                    raise HTTPException(status_code=404, detail="Not found")
+                return await request.app.state.student_service_client.resilience_snapshot()
 
     @app.get(definition.endpoint)
     async def example_data() -> dict[str, object]:
@@ -221,6 +236,7 @@ def create_app(
         @app.get(
             "/api/grades/student/{student_id}",
             response_model=GradeStudentResponse,
+            response_model_exclude_none=True,
         )
         async def grade_student(
             request: Request,
@@ -231,7 +247,7 @@ def create_app(
             trace_id = _request_id(request)
             response.headers["X-Request-ID"] = trace_id
             try:
-                student = await request.app.state.student_service_client.get_student(
+                result = await request.app.state.student_service_client.get_student_with_fallback(
                     student_id,
                     class_name=class_name,
                     request_id=trace_id,
@@ -241,7 +257,15 @@ def create_app(
                     status_code=exc.status_code,
                     detail=str(exc),
                 ) from exc
-            return GradeStudentResponse(request_id=trace_id, student=student)
+            return GradeStudentResponse(
+                request_id=trace_id,
+                student=result.student,
+                degraded=result.degraded if result.degraded else None,
+                fallback_used=result.fallback_used if result.fallback_used else None,
+                source=result.source if result.degraded else None,
+                reason=result.reason,
+                cache_age_seconds=result.cache_age_seconds,
+            )
 
         @app.post(
             "/api/grades/student/lookup",

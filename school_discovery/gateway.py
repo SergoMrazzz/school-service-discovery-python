@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import ipaddress
 import json
 import logging
@@ -11,7 +12,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -23,8 +24,14 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from school_discovery.config import Settings, get_settings
+from school_discovery.circuit_breaker import (
+    AsyncCircuitBreaker,
+    CircuitBreakerOpenError,
+)
 from school_discovery.consul import ConsulClient, ConsulError, ServiceInstance
+from school_discovery.fallback import LastKnownGoodCache
 from school_discovery.load_balancer import RoundRobinLoadBalancer
+from school_discovery.retry import RetryOperationTimeout, RetryPolicy
 
 logger = logging.getLogger("school_discovery.gateway")
 
@@ -47,6 +54,11 @@ class GatewayRoute:
     prefix: str
     backend_root: str
     preserve_api_prefix: bool = False
+
+
+@dataclass(frozen=True)
+class CachedGatewayResponse:
+    payload: dict[str, Any] | list[Any]
 
 
 GATEWAY_ROUTES = (
@@ -130,6 +142,8 @@ class GatewayMetrics:
         self._downstream_failures = 0
         self._failover_attempts = 0
         self._pool_timeouts = 0
+        self._fallback_activations = 0
+        self._fallback_reasons: dict[str, int] = {}
 
     async def record_request(self, status_code: int, duration_ms: float) -> None:
         async with self._lock:
@@ -160,6 +174,13 @@ class GatewayMetrics:
     async def record_pool_timeout(self) -> None:
         async with self._lock:
             self._pool_timeouts += 1
+
+    async def record_fallback(self, reason: str) -> None:
+        async with self._lock:
+            self._fallback_activations += 1
+            self._fallback_reasons[reason] = (
+                self._fallback_reasons.get(reason, 0) + 1
+            )
 
     async def snapshot(
         self,
@@ -198,6 +219,8 @@ class GatewayMetrics:
                 "downstream_failures": self._downstream_failures,
                 "failover_attempts": self._failover_attempts,
                 "pool_timeouts": self._pool_timeouts,
+                "fallback_activations": self._fallback_activations,
+                "fallback_reasons": dict(sorted(self._fallback_reasons.items())),
                 "rate_limit": {
                     "requests": rate_limit_requests,
                     "window_seconds": rate_limit_window_seconds,
@@ -244,6 +267,52 @@ def create_gateway_app(
             route.service_name: RoundRobinLoadBalancer()
             for route in GATEWAY_ROUTES
         }
+        app.state.retry_policies = {
+            route.service_name: RetryPolicy(
+                max_attempts=resolved_settings.retry_max_attempts,
+                initial_delay_seconds=(
+                    resolved_settings.retry_initial_delay_seconds
+                ),
+                backoff_multiplier=resolved_settings.retry_backoff_multiplier,
+                max_delay_seconds=resolved_settings.retry_max_delay_seconds,
+                operation_timeout_seconds=(
+                    resolved_settings.resilience_operation_timeout_seconds
+                ),
+                enabled=resolved_settings.retry_enabled,
+            )
+            for route in GATEWAY_ROUTES
+        }
+        app.state.circuit_breakers = {
+            route.service_name: AsyncCircuitBreaker[Response](
+                f"api-gateway:{route.service_name}",
+                failure_rate_threshold=(
+                    resolved_settings.circuit_breaker_failure_rate_threshold
+                ),
+                sliding_window_size=(
+                    resolved_settings.circuit_breaker_sliding_window_size
+                ),
+                minimum_calls=(
+                    resolved_settings.circuit_breaker_minimum_calls
+                ),
+                open_duration_seconds=(
+                    resolved_settings.circuit_breaker_open_duration_seconds
+                ),
+                half_open_max_calls=(
+                    resolved_settings.circuit_breaker_half_open_max_calls
+                ),
+                enabled=resolved_settings.circuit_breaker_enabled,
+                failure_predicate=_gateway_failure_predicate,
+                success_predicate=lambda response: response.status_code < 500,
+            )
+            for route in GATEWAY_ROUTES
+        }
+        app.state.fallback_cache: LastKnownGoodCache[CachedGatewayResponse] = (
+            LastKnownGoodCache(
+                ttl_seconds=resolved_settings.fallback_cache_ttl_seconds,
+                max_entries=resolved_settings.fallback_cache_max_entries,
+                copy_value=copy.deepcopy,
+            )
+        )
         app.state.gateway_metrics = GatewayMetrics()
         app.state.rate_limiter = rate_limiter or ProcessLocalRateLimiter(
             resolved_settings.gateway_rate_limit_requests,
@@ -275,6 +344,7 @@ def create_gateway_app(
             "/ready",
             "/info",
             "/_internal/metrics",
+            "/_internal/metrics/resilience",
         }:
             decision = await request.app.state.rate_limiter.check(client_key)
             if not decision.allowed:
@@ -403,6 +473,59 @@ def create_gateway_app(
         )
         return JSONResponse(content=snapshot)
 
+    @app.get("/_internal/metrics/resilience")
+    async def resilience_metrics(request: Request) -> JSONResponse:
+        client_host = request.client.host if request.client else ""
+        try:
+            is_loopback = ipaddress.ip_address(client_host).is_loopback
+        except ValueError:
+            is_loopback = False
+        if not is_loopback:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Not found"},
+            )
+        breakers = {
+            name: asdict(await breaker.snapshot())
+            for name, breaker in request.app.state.circuit_breakers.items()
+        }
+        retries = {
+            name: asdict(await policy.snapshot())
+            for name, policy in request.app.state.retry_policies.items()
+        }
+        cache = await request.app.state.fallback_cache.snapshot()
+        gateway_snapshot = await request.app.state.gateway_metrics.snapshot(
+            consul_metrics=request.app.state.consul_client.discovery_metrics(),
+            rate_limit_requests=(
+                resolved_settings.gateway_rate_limit_requests
+            ),
+            rate_limit_window_seconds=(
+                resolved_settings.gateway_rate_limit_window_seconds
+            ),
+        )
+        return JSONResponse(
+            content={
+                "process_local": True,
+                "circuit_breakers": breakers,
+                "retry_policies": retries,
+                "fallback_cache": cache,
+                "fallback": {
+                    "activations": gateway_snapshot["fallback_activations"],
+                    "reasons": gateway_snapshot["fallback_reasons"],
+                },
+                "downstream_failures": gateway_snapshot[
+                    "downstream_failures"
+                ],
+                "failover_attempts": gateway_snapshot["failover_attempts"],
+                "average_request_duration_ms": gateway_snapshot[
+                    "average_request_duration_ms"
+                ],
+                "p95_request_duration_ms": gateway_snapshot[
+                    "p95_request_duration_ms"
+                ],
+            }
+        )
+
     for route in GATEWAY_ROUTES:
         _register_routes(app, route)
 
@@ -433,6 +556,134 @@ def _register_routes(app: FastAPI, route: GatewayRoute) -> None:
 
 
 async def _proxy(
+    request: Request,
+    route: GatewayRoute,
+    path: str,
+) -> Response:
+    safe_retry = request.method in SAFE_RETRY_METHODS
+    retry_policy: RetryPolicy = request.app.state.retry_policies[
+        route.service_name
+    ]
+    breaker: AsyncCircuitBreaker[Response] = request.app.state.circuit_breakers[
+        route.service_name
+    ]
+
+    async def logical_operation() -> Response:
+        return await retry_policy.execute(
+            lambda: _proxy_once(request, route, path),
+            should_retry=_retryable_gateway_failure,
+            retry_safe=safe_retry,
+        )
+
+    try:
+        response = await breaker.call(logical_operation)
+    except CircuitBreakerOpenError as exc:
+        error = GatewayUpstreamError(
+            503, "Downstream dependency circuit breaker is open"
+        )
+        response = await _gateway_fallback(request, route, path, error)
+        if response is not None:
+            return response
+        raise error from exc
+    except RetryOperationTimeout as exc:
+        error = GatewayUpstreamError(504, "Upstream operation timed out")
+        response = await _gateway_fallback(request, route, path, error)
+        if response is not None:
+            return response
+        raise error from exc
+    except GatewayUpstreamError as exc:
+        response = await _gateway_fallback(request, route, path, exc)
+        if response is not None:
+            return response
+        raise
+
+    if (
+        request.method == "GET"
+        and route.service_name in {"student-service", "grade-service"}
+        and response.status_code == 200
+        and "authorization" not in request.headers
+    ):
+        try:
+            payload = json.loads(response.body)
+        except (ValueError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, (dict, list)) and not (
+            isinstance(payload, dict)
+            and payload.get("fallback_used") is True
+        ):
+            await request.app.state.fallback_cache.put(
+                _gateway_cache_key(request, route, path),
+                CachedGatewayResponse(payload),
+            )
+    return response
+
+
+async def _gateway_fallback(
+    request: Request,
+    route: GatewayRoute,
+    path: str,
+    error: GatewayUpstreamError,
+) -> JSONResponse | None:
+    if (
+        request.method != "GET"
+        or route.service_name not in {"student-service", "grade-service"}
+        or "authorization" in request.headers
+        or error.status_code not in {502, 503, 504}
+    ):
+        return None
+
+    cached = await request.app.state.fallback_cache.get(
+        _gateway_cache_key(request, route, path)
+    )
+    if cached is None:
+        return None
+    reason = {
+        502: "upstream_invalid_or_failed_response",
+        503: "downstream_service_unavailable",
+        504: "downstream_timeout",
+    }[error.status_code]
+    await request.app.state.gateway_metrics.record_fallback(reason)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "degraded": True,
+            "fallback_used": True,
+            "source": "last_known_good",
+            "reason": reason,
+            "cache_age_seconds": round(cached.age_seconds, 3),
+            "request_id": request.state.request_id,
+            "data": cached.value.payload,
+        },
+        headers={"X-Request-ID": request.state.request_id},
+    )
+
+
+def _gateway_cache_key(
+    request: Request,
+    route: GatewayRoute,
+    path: str,
+) -> tuple[str, str, tuple[tuple[str, str], ...]]:
+    return (
+        route.service_name,
+        _upstream_path(route, path),
+        tuple(request.query_params.multi_items()),
+    )
+
+
+def _retryable_gateway_failure(exc: Exception) -> bool:
+    return (
+        isinstance(exc, GatewayUpstreamError)
+        and exc.status_code in {502, 503, 504}
+    )
+
+
+def _gateway_failure_predicate(exc: Exception) -> bool:
+    if isinstance(exc, GatewayUpstreamError):
+        return exc.status_code >= 500
+    return True
+
+
+async def _proxy_once(
     request: Request,
     route: GatewayRoute,
     path: str,
@@ -487,6 +738,11 @@ async def _proxy(
 
         if upstream.status_code >= 500:
             await metrics.record_downstream_failure()
+        if safe_retry and upstream.status_code in {502, 503, 504}:
+            raise GatewayUpstreamError(
+                upstream.status_code,
+                "Upstream service is temporarily unavailable",
+            )
         if upstream.status_code in {204, 304} or request.method == "HEAD":
             return Response(
                 content=upstream.content,
