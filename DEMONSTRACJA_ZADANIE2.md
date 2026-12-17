@@ -9,6 +9,10 @@ Uruchom agenta deweloperskiego w osobnym oknie PowerShell. Jeśli Consul już dz
 ```powershell
 consul agent -dev -client=127.0.0.1
 ```
+Тут Сірьожка,в тебе по іншому 
+```powershell
+& "C:\Tools\Consul\consul.exe" agent -dev
+```
 
 W oknie projektu potwierdź dostępność:
 
