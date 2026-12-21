@@ -14,6 +14,11 @@ from school_discovery.gateway import (
     ProcessLocalRateLimiter,
     create_gateway_app,
 )
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+
+from school_discovery.tracing import configure_tracing
 
 SERVICE_NAMES = (
     "student-service",
@@ -44,6 +49,7 @@ def make_gateway(
     rate_limit: int = 30,
     consul_status: int = 200,
     settings: Settings | None = None,
+    tracing_runtime=None,
 ) -> tuple[
     object,
     httpx.AsyncClient,
@@ -96,6 +102,7 @@ def make_gateway(
         ),
         consul_client=consul,
         service_http_client=service_http,
+        tracing_runtime=tracing_runtime,
     )
     app.state.listening_port = 8080
     return app, consul_http, service_http, requests_to_consul, requests_to_services
@@ -163,6 +170,55 @@ def test_post_forwards_query_body_authorization_and_request_id() -> None:
     assert "X-Forwarded-For" not in upstream.headers
     assert response.headers["X-Request-ID"] == "trace-123"
     assert "X-Gateway-Duration-Ms" in response.headers
+
+
+def test_gateway_propagates_w3c_context_and_keeps_request_id_distinct() -> None:
+    exporter = InMemorySpanExporter()
+    settings = Settings(
+        _env_file=None,
+        service_name="api-gateway",
+        otel_tracing_enabled=True,
+    )
+    tracing = configure_tracing(
+        settings,
+        "api-gateway",
+        "api-gateway-test",
+        span_exporter=exporter,
+    )
+    app, consul_http, service_http, _, service_requests = make_gateway(
+        lambda request: httpx.Response(200, json={"ok": True}, request=request),
+        settings=settings,
+        tracing_runtime=tracing,
+    )
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    request_id = "request-42"
+    try:
+        with TestClient(app) as client:
+            response = client.get(
+                "/api/students/17",
+                headers={
+                    "traceparent": (
+                        f"00-{trace_id}-00f067aa0ba902b7-01"
+                    ),
+                    "tracestate": "vendor=value",
+                    "X-Request-ID": request_id,
+                },
+            )
+    finally:
+        asyncio.run(service_http.aclose())
+        asyncio.run(consul_http.aclose())
+
+    downstream_traceparent = service_requests[0].headers["traceparent"]
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == request_id
+    assert service_requests[0].headers["X-Request-ID"] == request_id
+    assert downstream_traceparent.split("-")[1] == trace_id
+    assert downstream_traceparent.split("-")[2] != "00f067aa0ba902b7"
+    assert service_requests[0].headers["tracestate"] == "vendor=value"
+    assert all(
+        span.context.trace_id == int(trace_id, 16)
+        for span in exporter.get_finished_spans()
+    )
 
 
 @pytest.mark.parametrize("status_code", [400, 404, 500])

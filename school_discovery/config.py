@@ -150,6 +150,36 @@ class Settings(BaseSettings):
             "FALLBACK_CACHE_MAX_ENTRIES", "APP_FALLBACK_CACHE_MAX_ENTRIES"
         ),
     )
+    otel_tracing_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "OTEL_TRACING_ENABLED", "APP_OTEL_TRACING_ENABLED"
+        ),
+    )
+    otel_service_name: str | None = Field(
+        default=None,
+        min_length=1,
+        validation_alias=AliasChoices(
+            "OTEL_SERVICE_NAME", "APP_OTEL_SERVICE_NAME"
+        ),
+    )
+    otel_exporter_otlp_endpoint: AnyHttpUrl = Field(
+        default="http://127.0.0.1:4318",
+        validation_alias=AliasChoices(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "APP_OTEL_EXPORTER_OTLP_ENDPOINT",
+        ),
+    )
+    otel_traces_sampler_probability: float = Field(
+        default=1.0,
+        ge=0,
+        le=1,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices(
+            "OTEL_TRACES_SAMPLER_PROBABILITY",
+            "APP_OTEL_TRACES_SAMPLER_PROBABILITY",
+        ),
+    )
     enable_dev_metrics: bool = False
     health_check_interval: str = "10s"
     health_check_timeout: str = "5s"

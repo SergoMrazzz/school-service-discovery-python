@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -59,7 +60,12 @@ class ScriptedFaultTransport:
             self.selected_steps.append(step)
 
         if step.delay_seconds > 0:
-            await asyncio.sleep(step.delay_seconds)
+            deadline = time.monotonic() + step.delay_seconds
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(remaining)
         if step.action is FaultAction.CONNECT_ERROR:
             raise httpx.ConnectError("Injected test connection failure", request=request)
         if step.action is FaultAction.READ_TIMEOUT:

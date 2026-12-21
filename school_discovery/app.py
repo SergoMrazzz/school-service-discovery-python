@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Annotated, AsyncIterator
 from uuid import uuid4
 
@@ -26,6 +26,12 @@ from school_discovery.student_client import (
     StudentServiceClient,
     StudentServiceClientError,
 )
+from school_discovery.tracing import (
+    TracingRuntime,
+    bind_log_context,
+    configure_tracing,
+    reset_log_context,
+)
 
 
 def create_app(
@@ -33,6 +39,7 @@ def create_app(
     consul_client: ConsulClient | None = None,
     service_http_client: httpx.AsyncClient | None = None,
     student_service_client: StudentServiceClient | None = None,
+    tracing_runtime: TracingRuntime | None = None,
 ) -> FastAPI:
     try:
         definition = SERVICE_DEFINITIONS[settings.service_name]
@@ -42,6 +49,13 @@ def create_app(
             f"Unsupported service name {settings.service_name!r}; "
             f"expected one of: {supported}"
         ) from exc
+
+    instance_id = create_instance_id(settings.service_name)
+    tracing = tracing_runtime or configure_tracing(
+        settings,
+        settings.service_name,
+        instance_id,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -60,6 +74,8 @@ def create_app(
             )
         )
         app.state.service_http_client = downstream_client
+        app.state.tracing = tracing
+        tracing.instrument_httpx_client(downstream_client)
         app.state.round_robin = RoundRobinLoadBalancer()
         app.state.student_service_client = student_service_client or (
             StudentServiceClient(
@@ -67,6 +83,7 @@ def create_app(
                 downstream_client,
                 app.state.round_robin,
                 settings=settings,
+                tracing_runtime=tracing,
             )
         )
         app.state.service_id = None
@@ -79,15 +96,19 @@ def create_app(
                     await client.deregister_service(service_id)
             finally:
                 try:
-                    if service_http_client is None:
-                        await downstream_client.aclose()
+                    tracing.shutdown()
                 finally:
-                    if consul_client is None:
-                        await client.close()
+                    try:
+                        if service_http_client is None:
+                            await downstream_client.aclose()
+                    finally:
+                        if consul_client is None:
+                            await client.close()
 
     app = FastAPI(title=settings.service_name, lifespan=lifespan)
-    app.state.instance_id = create_instance_id(settings.service_name)
+    app.state.instance_id = instance_id
     app.state.listening_port = None
+    app.state.tracing = tracing
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -248,24 +269,36 @@ def create_app(
             response.headers["X-Request-ID"] = trace_id
             try:
                 result = await request.app.state.student_service_client.get_student_with_fallback(
-                    student_id,
-                    class_name=class_name,
-                    request_id=trace_id,
+                    student_id, class_name=class_name, request_id=trace_id
                 )
             except StudentServiceClientError as exc:
                 raise HTTPException(
                     status_code=exc.status_code,
                     detail=str(exc),
                 ) from exc
-            return GradeStudentResponse(
-                request_id=trace_id,
-                student=result.student,
-                degraded=result.degraded if result.degraded else None,
-                fallback_used=result.fallback_used if result.fallback_used else None,
-                source=result.source if result.degraded else None,
-                reason=result.reason,
-                cache_age_seconds=result.cache_age_seconds,
+            tracing_runtime: TracingRuntime = request.app.state.tracing
+            span_scope = (
+                tracing_runtime.tracer.start_as_current_span(
+                    "school.grade.response.prepare",
+                    attributes={
+                        "operation.name": "grade.response.prepare",
+                        "fallback.used": result.fallback_used,
+                        "result.status": 200,
+                    },
+                )
+                if tracing_runtime.enabled
+                else nullcontext(None)
             )
+            with span_scope:
+                return GradeStudentResponse(
+                    request_id=trace_id,
+                    student=result.student,
+                    degraded=result.degraded if result.degraded else None,
+                    fallback_used=result.fallback_used if result.fallback_used else None,
+                    source=result.source if result.degraded else None,
+                    reason=result.reason,
+                    cache_age_seconds=result.cache_age_seconds,
+                )
 
         @app.post(
             "/api/grades/student/lookup",
@@ -292,10 +325,29 @@ def create_app(
                 ) from exc
             return GradeStudentResponse(request_id=trace_id, student=student)
 
+    @app.middleware("http")
+    async def correlation_middleware(
+        request: Request,
+        call_next: Callable[..., Any],
+    ) -> Response:
+        request_id = _request_id(request)
+        request.state.request_id = request_id
+        token = bind_log_context(request_id, settings.service_name)
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            reset_log_context(token)
+
+    tracing.instrument_fastapi(app)
     return app
 
 
 def _request_id(request: Request) -> str:
+    existing = getattr(request.state, "request_id", None)
+    if isinstance(existing, str):
+        return existing
     candidate = request.headers.get("X-Request-ID", "")
     if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", candidate) is None:
         return str(uuid4())

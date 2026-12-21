@@ -79,6 +79,25 @@ def test_health_check_settings_are_configurable(
     assert settings.health_check_deregister_after == "5m"
 
 
+def test_tracing_settings_accept_environment_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTEL_TRACING_ENABLED", "true")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "grade-service")
+    monkeypatch.setenv(
+        "APP_OTEL_EXPORTER_OTLP_ENDPOINT",
+        "http://127.0.0.1:14318",
+    )
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_PROBABILITY", "0.5")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.otel_tracing_enabled is True
+    assert settings.otel_service_name == "grade-service"
+    assert str(settings.otel_exporter_otlp_endpoint) == "http://127.0.0.1:14318/"
+    assert settings.otel_traces_sampler_probability == 0.5
+
+
 @pytest.mark.parametrize(
     ("overrides", "field"),
     [
@@ -116,6 +135,10 @@ def test_health_check_settings_are_configurable(
             "CIRCUIT_BREAKER_FAILURE_RATE_THRESHOLD",
         ),
         ({"retry_max_attempts": 0}, "RETRY_MAX_ATTEMPTS"),
+        (
+            {"otel_traces_sampler_probability": 1.1},
+            "OTEL_TRACES_SAMPLER_PROBABILITY",
+        ),
     ],
 )
 def test_invalid_configuration_is_rejected(
