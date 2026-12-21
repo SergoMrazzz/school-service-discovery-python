@@ -16,7 +16,7 @@ if (-not (Test-Path $Python)) {
 Push-Location $ProjectRoot
 try {
     Write-Output '== Python compilation =='
-    & $Python -m compileall -q school_discovery tests test-performance.py
+    & $Python -m compileall -q school_discovery tests performance test-performance.py
     if ($LASTEXITCODE -ne 0) {
         throw "compileall failed with exit code $LASTEXITCODE"
     }
@@ -34,6 +34,12 @@ try {
         'test-retry.ps1',
         'test-fallback.ps1',
         'test-resilience.ps1',
+        'start-jaeger.ps1',
+        'stop-jaeger.ps1',
+        'test-tracing.ps1',
+        'test-trace-propagation.ps1',
+        'test-observability.ps1',
+        'test-sampling.ps1',
         'test-all.ps1'
     )) {
         $parseErrors = @()

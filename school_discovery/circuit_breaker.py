@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Generic, TypeVar
 
 
 T = TypeVar("T")
+TraceAttributes = Mapping[str, str | int | float | bool]
+logger = logging.getLogger(__name__)
 
 
 class CircuitState(StrEnum):
@@ -57,6 +60,7 @@ class AsyncCircuitBreaker(Generic[T]):
         monotonic: Callable[[], float] = time.monotonic,
         failure_predicate: Callable[[Exception], bool] | None = None,
         success_predicate: Callable[[T], bool] | None = None,
+        event_callback: Callable[[str, TraceAttributes], None] | None = None,
     ) -> None:
         if not dependency:
             raise ValueError("dependency must not be empty")
@@ -85,6 +89,7 @@ class AsyncCircuitBreaker(Generic[T]):
         self._monotonic = monotonic
         self._failure_predicate = failure_predicate or (lambda _: True)
         self._success_predicate = success_predicate or (lambda _: True)
+        self._event_callback = event_callback
         self._lock = asyncio.Lock()
         self._state = CircuitState.CLOSED
         self._outcomes: deque[bool] = deque(maxlen=sliding_window_size)
@@ -113,6 +118,17 @@ class AsyncCircuitBreaker(Generic[T]):
             async with self._lock:
                 retry_after = max(0.0, self._open_until - now)
                 self._rejected_calls += 1
+                rejected_state = self._state.value
+            self._emit(
+                "circuit_breaker.rejected",
+                {
+                    "circuit_breaker.dependency": self.dependency,
+                    "circuit_breaker.state": rejected_state,
+                    "circuit_breaker.retry_after_ms": round(
+                        retry_after * 1000, 3
+                    ),
+                },
+            )
             raise CircuitBreakerOpenError(self.dependency, retry_after)
 
         try:
@@ -201,7 +217,10 @@ class AsyncCircuitBreaker(Generic[T]):
             self._half_open_inflight = max(0, self._half_open_inflight - 1)
             if failed:
                 self._failures += 1
-                self._transition_to_open_locked(self._monotonic())
+                self._transition_to_open_locked(
+                    self._monotonic(),
+                    failure_classification="half_open_probe_failed",
+                )
                 return
             self._successes += 1
             self._half_open_successes += 1
@@ -209,12 +228,18 @@ class AsyncCircuitBreaker(Generic[T]):
                 self._half_open_successes >= self._half_open_max_calls
                 and self._half_open_inflight == 0
             ):
+                previous_state = self._state
                 self._state = CircuitState.CLOSED
                 self._outcomes.clear()
                 self._half_open_started = 0
                 self._half_open_successes = 0
                 self._generation += 1
                 self._recovery_transitions += 1
+                self._emit_state_change(
+                    previous_state,
+                    CircuitState.CLOSED,
+                    "recovery_succeeded",
+                )
 
     async def _release_cancelled(self, permit: str) -> None:
         if not permit.startswith("half:"):
@@ -230,11 +255,17 @@ class AsyncCircuitBreaker(Generic[T]):
 
     def _refresh_open_state_locked(self, now: float) -> None:
         if self._state is CircuitState.OPEN and now >= self._open_until:
+            previous_state = self._state
             self._state = CircuitState.HALF_OPEN
             self._half_open_started = 0
             self._half_open_inflight = 0
             self._half_open_successes = 0
             self._generation += 1
+            self._emit_state_change(
+                previous_state,
+                CircuitState.HALF_OPEN,
+                "open_duration_elapsed",
+            )
 
     def _open_if_threshold_reached_locked(self) -> None:
         if len(self._outcomes) < self._minimum_calls:
@@ -245,12 +276,51 @@ class AsyncCircuitBreaker(Generic[T]):
             / len(self._outcomes)
         )
         if failure_rate >= self._failure_rate_threshold:
-            self._transition_to_open_locked(self._monotonic())
+            self._transition_to_open_locked(
+                self._monotonic(),
+                failure_classification="failure_rate_threshold_exceeded",
+            )
 
-    def _transition_to_open_locked(self, now: float) -> None:
+    def _transition_to_open_locked(
+        self,
+        now: float,
+        *,
+        failure_classification: str,
+    ) -> None:
+        previous_state = self._state
         self._state = CircuitState.OPEN
         self._open_until = now + self._open_duration_seconds
         self._half_open_started = 0
         self._half_open_inflight = 0
         self._half_open_successes = 0
         self._generation += 1
+        self._emit_state_change(
+            previous_state,
+            CircuitState.OPEN,
+            failure_classification,
+        )
+
+    def _emit_state_change(
+        self,
+        previous_state: CircuitState,
+        next_state: CircuitState,
+        failure_classification: str,
+    ) -> None:
+        self._emit(
+            "circuit_breaker.state_change",
+            {
+                "circuit_breaker.dependency": self.dependency,
+                "circuit_breaker.from": previous_state.value,
+                "circuit_breaker.to": next_state.value,
+                "circuit_breaker.state": next_state.value,
+                "failure.classification": failure_classification,
+            },
+        )
+
+    def _emit(self, name: str, attributes: TraceAttributes) -> None:
+        if self._event_callback is None:
+            return
+        try:
+            self._event_callback(name, attributes)
+        except Exception:
+            logger.warning("Unable to record circuit breaker event", exc_info=True)

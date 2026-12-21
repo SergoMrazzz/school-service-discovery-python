@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from urllib.parse import quote
 
@@ -20,6 +21,7 @@ from school_discovery.load_balancer import RoundRobinLoadBalancer
 from school_discovery.retry import RetryOperationTimeout, RetryPolicy
 from school_discovery.resilience_metrics import ResilienceMetrics
 from school_discovery.schemas import StudentLookupRequest, StudentResponse
+from school_discovery.tracing import TracingRuntime
 
 
 class StudentServiceClientError(RuntimeError):
@@ -60,11 +62,16 @@ class StudentServiceClient:
         circuit_breaker: AsyncCircuitBreaker[StudentResponse] | None = None,
         retry_policy: RetryPolicy | None = None,
         resilience_metrics: ResilienceMetrics | None = None,
+        tracing_runtime: TracingRuntime | None = None,
     ) -> None:
         resolved_settings = settings or Settings(_env_file=None)
         self._consul_client = consul_client
         self._http_client = http_client
         self._load_balancer = load_balancer
+        self._tracing = (
+            tracing_runtime if tracing_runtime and tracing_runtime.enabled else None
+        )
+        self._tracer = self._tracing.tracer if self._tracing else None
         self.resilience_metrics = resilience_metrics or ResilienceMetrics()
         self._dependency = "grade-service:student-service"
         self.fallback_cache: LastKnownGoodCache[StudentResponse] = LastKnownGoodCache(
@@ -81,6 +88,8 @@ class StudentServiceClient:
                 resolved_settings.resilience_operation_timeout_seconds
             ),
             enabled=resolved_settings.retry_enabled,
+            tracer=self._tracer,
+            event_callback=self._tracing.add_event if self._tracing else None,
         )
         self.circuit_breaker = circuit_breaker or AsyncCircuitBreaker(
             self._dependency,
@@ -99,6 +108,7 @@ class StudentServiceClient:
             ),
             enabled=resolved_settings.circuit_breaker_enabled,
             failure_predicate=self._is_infrastructure_failure,
+            event_callback=self._tracing.add_event if self._tracing else None,
         )
 
     async def get_student_with_fallback(
@@ -109,31 +119,77 @@ class StudentServiceClient:
         request_id: str | None = None,
     ) -> StudentLookupResult:
         cache_key = self._cache_key(student_id, class_name)
-        try:
-            student = await self.get_student(
-                student_id,
-                class_name=class_name,
-                request_id=request_id,
+        span_scope = (
+            self._tracer.start_as_current_span(
+                "school.student.lookup_with_fallback",
+                attributes={
+                    "operation.name": "student.lookup_with_fallback",
+                    "fallback.used": False,
+                },
+                record_exception=False,
+                set_status_on_exception=False,
             )
-        except StudentServiceClientError as exc:
-            if exc.status_code not in {502, 503, 504}:
-                raise
-            cached = await self.fallback_cache.get(cache_key)
-            if cached is None:
-                raise
-            result = StudentLookupResult(
-                student=cached.value,
-                degraded=True,
-                fallback_used=True,
-                source="last_known_good",
-                reason=self._fallback_reason(exc.status_code),
-                cache_age_seconds=round(cached.age_seconds, 3),
-            )
-            await self.resilience_metrics.record_fallback(
-                self._dependency, result.reason or "unknown"
-            )
-            return result
-        return StudentLookupResult(student=student)
+            if self._tracer
+            else nullcontext(None)
+        )
+        with span_scope as span:
+            try:
+                student = await self.get_student(
+                    student_id,
+                    class_name=class_name,
+                    request_id=request_id,
+                )
+            except StudentServiceClientError as exc:
+                if exc.status_code not in {502, 503, 504}:
+                    raise
+                cached = await self.fallback_cache.get(cache_key)
+                if cached is None:
+                    if self._tracing:
+                        self._tracing.add_event(
+                            "fallback.unavailable",
+                            {
+                                "fallback.used": False,
+                                "fallback.reason": self._fallback_reason(
+                                    exc.status_code
+                                ),
+                            },
+                        )
+                        if span is not None and exc.status_code >= 500:
+                            self._tracing.record_error(
+                                span,
+                                error_type=type(exc).__name__,
+                                status_code=exc.status_code,
+                                description="No fallback response is available",
+                            )
+                    raise
+                result = StudentLookupResult(
+                    student=cached.value,
+                    degraded=True,
+                    fallback_used=True,
+                    source="last_known_good",
+                    reason=self._fallback_reason(exc.status_code),
+                    cache_age_seconds=round(cached.age_seconds, 3),
+                )
+                if span is not None and span.is_recording():
+                    span.set_attribute("fallback.used", True)
+                    span.set_attribute("fallback.source", "last_known_good")
+                    span.set_attribute("fallback.reason", result.reason or "unknown")
+                if self._tracing:
+                    self._tracing.add_event(
+                        "fallback.activated",
+                        {
+                            "fallback.used": True,
+                            "fallback.source": "last_known_good",
+                            "fallback.reason": result.reason or "unknown",
+                        },
+                    )
+                await self.resilience_metrics.record_fallback(
+                    self._dependency, result.reason or "unknown"
+                )
+                return result
+            if span is not None and span.is_recording():
+                span.set_attribute("result.status", 200)
+            return StudentLookupResult(student=student)
 
     async def get_student(
         self,
@@ -178,6 +234,44 @@ class StudentServiceClient:
         )
 
     async def _run_resilient_call(
+        self,
+        operation: Callable[[], Awaitable[StudentResponse]],
+        *,
+        retry_safe: bool,
+    ) -> StudentResponse:
+        span_scope = (
+            self._tracer.start_as_current_span(
+                "school.student.lookup",
+                attributes={
+                    "operation.name": "student.lookup",
+                    "fallback.used": False,
+                },
+                record_exception=False,
+                set_status_on_exception=False,
+            )
+            if self._tracer
+            else nullcontext(None)
+        )
+        with span_scope as span:
+            try:
+                result = await self._run_resilient_call_inner(
+                    operation,
+                    retry_safe=retry_safe,
+                )
+            except StudentServiceClientError as exc:
+                if span is not None and span.is_recording() and exc.status_code >= 500:
+                    self._tracing.record_error(
+                        span,
+                        error_type=type(exc).__name__,
+                        status_code=exc.status_code,
+                        description="Student service operation failed",
+                    )
+                raise
+            if span is not None and span.is_recording():
+                span.set_attribute("result.status", 200)
+            return result
+
+    async def _run_resilient_call_inner(
         self,
         operation: Callable[[], Awaitable[StudentResponse]],
         *,
@@ -268,14 +362,36 @@ class StudentServiceClient:
         expected_student_id: int,
         expected_class_name: str | None,
     ) -> StudentResponse:
-        try:
-            instances = await self._consul_client.discover_healthy_instances(
-                "student-service"
+        discovery_scope = (
+            self._tracer.start_as_current_span(
+                "school.discovery.resolve",
+                attributes={
+                    "discovery.service.name": "student-service",
+                },
+                record_exception=False,
+                set_status_on_exception=False,
             )
-        except ConsulError as exc:
-            raise StudentServiceClientError(
-                "Student service discovery is unavailable", 503
-            ) from exc
+            if self._tracer
+            else nullcontext(None)
+        )
+        with discovery_scope as discovery_span:
+            try:
+                instances = await self._consul_client.discover_healthy_instances(
+                    "student-service"
+                )
+            except ConsulError as exc:
+                if discovery_span is not None:
+                    self._tracing.record_error(
+                        discovery_span,
+                        error_type=type(exc).__name__,
+                        status_code=503,
+                        description="Service discovery failed",
+                    )
+                raise StudentServiceClientError(
+                    "Student service discovery is unavailable", 503
+                ) from exc
+            if discovery_span is not None and discovery_span.is_recording():
+                discovery_span.set_attribute("result.status", 200 if instances else 503)
 
         if not instances:
             raise StudentServiceClientError(
@@ -288,9 +404,26 @@ class StudentServiceClient:
         attempts = len(instances) if retry_safe else 1
 
         for attempt_index in range(attempts):
-            instance = await self._load_balancer.select(
-                instances, excluded_ids=failed_ids
+            selection_scope = (
+                self._tracer.start_as_current_span(
+                    "school.loadbalancer.select",
+                    attributes={
+                        "discovery.service.name": "student-service",
+                    },
+                    record_exception=False,
+                    set_status_on_exception=False,
+                )
+                if self._tracer
+                else nullcontext(None)
             )
+            with selection_scope as selection_span:
+                instance = await self._load_balancer.select(
+                    instances, excluded_ids=failed_ids
+                )
+                if instance is not None and selection_span is not None:
+                    selection_span.set_attribute(
+                        "selected.instance", instance.service_id
+                    )
             if instance is None:
                 break
 
@@ -340,7 +473,22 @@ class StudentServiceClient:
                 break
 
             try:
-                student = StudentResponse.model_validate(response.json())
+                validation_scope = (
+                    self._tracer.start_as_current_span(
+                        "school.student.validate",
+                        attributes={
+                            "operation.name": "student.validate",
+                        },
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    )
+                    if self._tracer
+                    else nullcontext(None)
+                )
+                with validation_scope as validation_span:
+                    student = StudentResponse.model_validate(response.json())
+                    if validation_span is not None:
+                        validation_span.set_attribute("result.status", 200)
                 if (
                     student.student_id != expected_student_id
                     or (

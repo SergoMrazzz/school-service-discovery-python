@@ -11,7 +11,7 @@ import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +32,14 @@ from school_discovery.consul import ConsulClient, ConsulError, ServiceInstance
 from school_discovery.fallback import LastKnownGoodCache
 from school_discovery.load_balancer import RoundRobinLoadBalancer
 from school_discovery.retry import RetryOperationTimeout, RetryPolicy
+from school_discovery.tracing import (
+    TraceContextLogFilter,
+    TracingRuntime,
+    bind_log_context,
+    configure_tracing,
+    reset_log_context,
+    sanitize_http_path,
+)
 
 logger = logging.getLogger("school_discovery.gateway")
 
@@ -241,8 +249,13 @@ def create_gateway_app(
     consul_client: ConsulClient | None = None,
     service_http_client: httpx.AsyncClient | None = None,
     rate_limiter: ProcessLocalRateLimiter | None = None,
+    tracing_runtime: TracingRuntime | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
+    instance_id = f"api-gateway-{uuid4()}"
+    tracing = tracing_runtime or configure_tracing(
+        resolved_settings, "api-gateway", instance_id
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -263,6 +276,8 @@ def create_gateway_app(
         )
         app.state.consul_client = discovery
         app.state.service_http_client = upstream_http
+        app.state.tracing = tracing
+        tracing.instrument_httpx_client(upstream_http)
         app.state.load_balancers = {
             route.service_name: RoundRobinLoadBalancer()
             for route in GATEWAY_ROUTES
@@ -279,6 +294,8 @@ def create_gateway_app(
                     resolved_settings.resilience_operation_timeout_seconds
                 ),
                 enabled=resolved_settings.retry_enabled,
+                tracer=tracing.tracer if tracing.enabled else None,
+                event_callback=tracing.add_event if tracing.enabled else None,
             )
             for route in GATEWAY_ROUTES
         }
@@ -303,6 +320,7 @@ def create_gateway_app(
                 enabled=resolved_settings.circuit_breaker_enabled,
                 failure_predicate=_gateway_failure_predicate,
                 success_predicate=lambda response: response.status_code < 500,
+                event_callback=tracing.add_event if tracing.enabled else None,
             )
             for route in GATEWAY_ROUTES
         }
@@ -322,70 +340,78 @@ def create_gateway_app(
             yield
         finally:
             try:
-                if service_http_client is None:
-                    await upstream_http.aclose()
+                try:
+                    tracing.shutdown()
+                finally:
+                    if service_http_client is None:
+                        await upstream_http.aclose()
             finally:
                 if consul_client is None:
                     await discovery.close()
 
     app = FastAPI(title="api-gateway", lifespan=lifespan)
-    app.state.instance_id = f"api-gateway-{uuid4()}"
+    app.state.instance_id = instance_id
     app.state.listening_port: int | None = None
+    app.state.tracing = tracing
 
     @app.middleware("http")
     async def request_middleware(request: Request, call_next: Callable[..., Any]) -> Response:
         started = time.perf_counter()
         request_id = _request_id(request.headers.get("X-Request-ID", ""))
         request.state.request_id = request_id
-        client_key = request.client.host if request.client else "unknown"
-        decision: RateLimitDecision | None = None
-        if request.url.path not in {
-            "/health",
-            "/ready",
-            "/info",
-            "/_internal/metrics",
-            "/_internal/metrics/resilience",
-        }:
-            decision = await request.app.state.rate_limiter.check(client_key)
-            if not decision.allowed:
-                response = JSONResponse(
-                    status_code=429,
-                    content={"detail": "Rate limit exceeded"},
-                    headers={"Retry-After": str(decision.retry_after_seconds)},
-                )
+        token = bind_log_context(request_id, "api-gateway")
+        try:
+            client_key = request.client.host if request.client else "unknown"
+            decision: RateLimitDecision | None = None
+            if request.url.path not in {
+                "/health",
+                "/ready",
+                "/info",
+                "/_internal/metrics",
+                "/_internal/metrics/resilience",
+            }:
+                decision = await request.app.state.rate_limiter.check(client_key)
+                if not decision.allowed:
+                    response = JSONResponse(
+                        status_code=429,
+                        content={"detail": "Rate limit exceeded"},
+                        headers={"Retry-After": str(decision.retry_after_seconds)},
+                    )
+                else:
+                    response = await call_next(request)
             else:
                 response = await call_next(request)
-        else:
-            response = await call_next(request)
 
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        await request.app.state.gateway_metrics.record_request(
-            response.status_code, elapsed_ms
-        )
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Gateway-Duration-Ms"] = f"{elapsed_ms:.2f}"
-        if decision is not None:
-            response.headers["X-RateLimit-Limit"] = str(
-                resolved_settings.gateway_rate_limit_requests
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            await request.app.state.gateway_metrics.record_request(
+                response.status_code, elapsed_ms
             )
-            response.headers["X-RateLimit-Remaining"] = str(decision.remaining)
-            if decision.retry_after_seconds is not None:
-                response.headers["Retry-After"] = str(
-                    decision.retry_after_seconds
+            response.headers["X-Request-ID"] = request_id
+            response.headers["X-Gateway-Duration-Ms"] = f"{elapsed_ms:.2f}"
+            if decision is not None:
+                response.headers["X-RateLimit-Limit"] = str(
+                    resolved_settings.gateway_rate_limit_requests
                 )
-        logger.info(
-            "Gateway request completed",
-            extra={
-                "event": "gateway_request",
-                "request_id": request_id,
-                "client_ip": client_key,
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": round(elapsed_ms, 2),
-            },
-        )
-        return response
+                response.headers["X-RateLimit-Remaining"] = str(decision.remaining)
+                if decision.retry_after_seconds is not None:
+                    response.headers["Retry-After"] = str(
+                        decision.retry_after_seconds
+                    )
+            logger.info(
+                "Gateway request completed",
+                extra={
+                    "event": "gateway_request",
+                    "request_id": request_id,
+                    "client_ip": client_key,
+                    "method": request.method,
+                    "path": sanitize_http_path(request.url.path),
+                    "status_code": response.status_code,
+                    "duration_ms": round(elapsed_ms, 2),
+                },
+            )
+            return response
+        finally:
+            reset_log_context(token)
 
     @app.exception_handler(GatewayUpstreamError)
     async def upstream_error_handler(
@@ -529,6 +555,7 @@ def create_gateway_app(
     for route in GATEWAY_ROUTES:
         _register_routes(app, route)
 
+    tracing.instrument_fastapi(app)
     return app
 
 
@@ -556,6 +583,47 @@ def _register_routes(app: FastAPI, route: GatewayRoute) -> None:
 
 
 async def _proxy(
+    request: Request,
+    route: GatewayRoute,
+    path: str,
+) -> Response:
+    tracing: TracingRuntime = request.app.state.tracing
+    span_scope = (
+        tracing.tracer.start_as_current_span(
+            "school.gateway.request",
+            attributes={
+                "operation.name": "gateway.proxy",
+                "request.method": request.method,
+                "fallback.used": False,
+            },
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+        if tracing.enabled
+        else nullcontext(None)
+    )
+    with span_scope as span:
+        try:
+            response = await _proxy_with_resilience(request, route, path)
+        except GatewayUpstreamError as exc:
+            if span is not None and span.is_recording() and exc.status_code >= 500:
+                tracing.record_error(
+                    span,
+                    error_type=type(exc).__name__,
+                    status_code=exc.status_code,
+                    description="Gateway upstream operation failed",
+                )
+            raise
+        if span is not None and span.is_recording():
+            span.set_attribute("result.status", response.status_code)
+            span.set_attribute(
+                "fallback.used",
+                bool(getattr(request.state, "fallback_used", False)),
+            )
+        return response
+
+
+async def _proxy_with_resilience(
     request: Request,
     route: GatewayRoute,
     path: str,
@@ -636,12 +704,31 @@ async def _gateway_fallback(
         _gateway_cache_key(request, route, path)
     )
     if cached is None:
+        tracing: TracingRuntime = request.app.state.tracing
+        tracing.add_event(
+            "fallback.unavailable",
+            {
+                "fallback.used": False,
+                "fallback.reason": "no_last_known_good_response",
+                "result.status": error.status_code,
+            },
+        )
         return None
     reason = {
         502: "upstream_invalid_or_failed_response",
         503: "downstream_service_unavailable",
         504: "downstream_timeout",
     }[error.status_code]
+    request.state.fallback_used = True
+    tracing = request.app.state.tracing
+    tracing.add_event(
+        "fallback.activated",
+        {
+            "fallback.used": True,
+            "fallback.source": "last_known_good",
+            "fallback.reason": reason,
+        },
+    )
     await request.app.state.gateway_metrics.record_fallback(reason)
     return JSONResponse(
         status_code=200,
@@ -689,12 +776,37 @@ async def _proxy_once(
     path: str,
 ) -> Response:
     consul: ConsulClient = request.app.state.consul_client
-    try:
-        instances = await consul.discover_healthy_instances(route.service_name)
-    except ConsulError as exc:
-        raise GatewayUpstreamError(
-            503, "Service discovery is temporarily unavailable"
-        ) from exc
+    tracing: TracingRuntime = request.app.state.tracing
+    discovery_scope = (
+        tracing.tracer.start_as_current_span(
+            "school.discovery.resolve",
+            attributes={
+                "discovery.service.name": route.service_name,
+            },
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+        if tracing.enabled
+        else nullcontext(None)
+    )
+    with discovery_scope as discovery_span:
+        try:
+            instances = await consul.discover_healthy_instances(route.service_name)
+        except ConsulError as exc:
+            if discovery_span is not None:
+                tracing.record_error(
+                    discovery_span,
+                    error_type=type(exc).__name__,
+                    status_code=503,
+                    description="Service discovery failed",
+                )
+            raise GatewayUpstreamError(
+                503, "Service discovery is temporarily unavailable"
+            ) from exc
+        if discovery_span is not None and discovery_span.is_recording():
+            discovery_span.set_attribute(
+                "result.status", 200 if instances else 503
+            )
     if not instances:
         raise GatewayUpstreamError(
             503, f"No healthy {route.service_name} instances are available"
@@ -705,9 +817,26 @@ async def _proxy_once(
     failed_ids: set[str] = set()
     last_error: Exception | None = None
     for attempt_index in range(attempts):
-        instance: ServiceInstance | None = await request.app.state.load_balancers[
-            route.service_name
-        ].select(instances, excluded_ids=failed_ids)
+        selection_scope = (
+            tracing.tracer.start_as_current_span(
+                "school.loadbalancer.select",
+                attributes={
+                    "discovery.service.name": route.service_name,
+                },
+                record_exception=False,
+                set_status_on_exception=False,
+            )
+            if tracing.enabled
+            else nullcontext(None)
+        )
+        with selection_scope as selection_span:
+            instance: ServiceInstance | None = await request.app.state.load_balancers[
+                route.service_name
+            ].select(instances, excluded_ids=failed_ids)
+            if instance is not None and selection_span is not None:
+                selection_span.set_attribute(
+                    "selected.instance", instance.service_id
+                )
         if instance is None:
             break
         metrics: GatewayMetrics = request.app.state.gateway_metrics
@@ -856,6 +985,9 @@ class GatewayJsonLogFormatter(logging.Formatter):
         for field in (
             "event",
             "request_id",
+            "trace_id",
+            "span_id",
+            "service_name",
             "client_ip",
             "method",
             "path",
@@ -866,13 +998,14 @@ class GatewayJsonLogFormatter(logging.Formatter):
             if value is not None:
                 payload[field] = value
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception_type"] = record.exc_info[0].__name__
         return json.dumps(payload, ensure_ascii=False)
 
 
 def configure_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(GatewayJsonLogFormatter())
+    handler.addFilter(TraceContextLogFilter())
     logger.handlers.clear()
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
@@ -898,6 +1031,7 @@ def main() -> None:
         port=args.port,
         log_level="info",
         log_config=None,
+        access_log=False,
     )
 
 

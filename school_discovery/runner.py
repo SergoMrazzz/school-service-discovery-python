@@ -14,6 +14,7 @@ import uvicorn
 from school_discovery.app import create_app
 from school_discovery.config import Settings, get_settings
 from school_discovery.consul import ConsulError
+from school_discovery.tracing import TraceContextLogFilter
 
 logger = logging.getLogger(__name__)
 
@@ -26,18 +27,28 @@ class JsonLogFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        for field in ("event", "service_name", "instance_id", "address", "port"):
+        for field in (
+            "event",
+            "service_name",
+            "instance_id",
+            "address",
+            "port",
+            "request_id",
+            "trace_id",
+            "span_id",
+        ):
             value = getattr(record, field, None)
             if value is not None:
                 payload[field] = value
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception_type"] = record.exc_info[0].__name__
         return json.dumps(payload, ensure_ascii=False)
 
 
 def configure_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(JsonLogFormatter())
+    handler.addFilter(TraceContextLogFilter())
     root_logger = logging.getLogger()
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
@@ -73,6 +84,7 @@ async def run(settings: Settings) -> None:
                 port=listening_port,
                 log_level="info",
                 log_config=None,
+                access_log=False,
             )
         )
         serve_task = asyncio.create_task(server.serve(sockets=[listener]))
@@ -132,26 +144,13 @@ def main() -> None:
     args = parser.parse_args()
 
     base_settings = get_settings()
-    settings = Settings(
-        service_name=args.service_name or base_settings.service_name,
-        service_host=base_settings.service_host,
-        service_port=(
-            base_settings.service_port if args.port is None else args.port
-        ),
-        consul_url=base_settings.consul_url,
-        consul_timeout_seconds=base_settings.consul_timeout_seconds,
-        discovery_cache_ttl_seconds=base_settings.discovery_cache_ttl_seconds,
-        http_connect_timeout_seconds=base_settings.http_connect_timeout_seconds,
-        http_read_timeout_seconds=base_settings.http_read_timeout_seconds,
-        http_pool_timeout_seconds=base_settings.http_pool_timeout_seconds,
-        gateway_rate_limit_requests=base_settings.gateway_rate_limit_requests,
-        gateway_rate_limit_window_seconds=(
-            base_settings.gateway_rate_limit_window_seconds
-        ),
-        enable_dev_metrics=base_settings.enable_dev_metrics,
-        health_check_interval=base_settings.health_check_interval,
-        health_check_timeout=base_settings.health_check_timeout,
-        health_check_deregister_after=base_settings.health_check_deregister_after,
+    settings = base_settings.model_copy(
+        update={
+            "service_name": args.service_name or base_settings.service_name,
+            "service_port": (
+                base_settings.service_port if args.port is None else args.port
+            ),
+        }
     )
     configure_logging()
     asyncio.run(run(settings))

@@ -380,3 +380,54 @@ requirements.txt
 - Cache discovery jest lokalny dla procesu i może utrzymywać stan zdrowia do końca skonfigurowanego TTL; transport failure natychmiast go unieważnia. Circuit Breaker i cache last-known-good to osobne mechanizmy z odrębnymi celami.
 - Consul outage sprawdzany jest automatycznie przez mocki; niedostępność rzeczywistego agenta nie jest celowo wymuszana automatycznie, aby nie zatrzymać współdzielonego procesu.
 - Testy automatyczne używają mocków i same nie dowodzą dostępności Consula; live status należy sprawdzić w Consul Dashboard lub przez API.
+
+## Zadanie 5 — Distributed Tracing i observability
+
+Tracing oparty jest na OpenTelemetry SDK, instrumentacji FastAPI i HTTPX oraz OTLP/HTTP. Każdy backend dziedziczy logiczne `service.name` z własnego `APP_SERVICE_NAME`; Gateway ma nazwę `api-gateway`. `service.instance.id` jest generowane osobno dla każdej instancji. W3C Trace Context propaguje `traceparent` i `tracestate`, natomiast istniejący `X-Request-ID` pozostaje odrębnym identyfikatorem i jest zachowywany przez Gateway, grade-service i retry. Logi JSON zawierają `service_name`, `request_id`, `trace_id` i `span_id`; ścieżki z ID studenta są redagowane, a body i nagłówki Authorization nie są logowane ani umieszczane w atrybutach spanów. Trace ID nie jest etykietą metryki.
+
+Tracing jest domyślnie wyłączony, aby start aplikacji nie zależał od Jaegera. Po uruchomieniu Dockera włącz Jaegera i ustaw konfigurację dla nowych procesów:
+
+```powershell
+.\start-jaeger.ps1
+$env:APP_OTEL_TRACING_ENABLED = 'true'
+$env:APP_OTEL_EXPORTER_OTLP_ENDPOINT = 'http://127.0.0.1:4318'
+$env:APP_OTEL_TRACES_SAMPLER_PROBABILITY = '1.0'
+.\start-all.ps1 -StudentInstances 2
+```
+
+Obraz `cr.jaegertracing.io/jaegertracing/jaeger:2.23.0` udostępnia UI tylko na loopback `http://127.0.0.1:16686`, OTLP/gRPC na `4317` i OTLP/HTTP na `4318`. Jaeger all-in-one przechowuje ślady w pamięci tymczasowej; nie jest to trwałość produkcyjna. Zmienne środowiskowe są dziedziczone przez procesy uruchomione przez `start-all.ps1`. Skrypt ponownie używa zdrowych już uruchomionych instancji — nie zmienia ich konfiguracji; włącz tracing przed pierwszym startem albo zatrzymaj wyłącznie procesy zarządzane przez projekt przez `.\stop-all.ps1`, a następnie uruchom ponownie. Jaeger nie jest uruchamiany ani zatrzymywany przez `start-all.ps1`/`stop-all.ps1`; `.\stop-jaeger.ps1` zatrzymuje wyłącznie usługę Jaeger tego projektu Compose, bez usuwania kontenera i innych zasobów Docker.
+
+Nie ustawiaj wspólnego `APP_OTEL_SERVICE_NAME` dla wszystkich procesów. Pozostaw tę opcję nieustawioną, aby każda usługa otrzymała własną nazwę logiczną. Jeśli potrzebny jest override, ustawiaj go osobno dla danego procesu. Sam adres eksportera jest adresem bazowym; aplikacja wysyła OTLP do `/v1/traces`. Dla lokalnego endpointu można także ustawić `OTEL_TRACING_ENABLED`, `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT` i `OTEL_TRACES_SAMPLER_PROBABILITY` bez prefiksu `APP_`.
+
+Przykładowy ślad `/api/grades/student/{student_id}` obejmuje automatyczne spany HTTP Gateway i grade-service, wywołania HTTPX, `school.gateway.request`, `school.discovery.resolve`, `school.loadbalancer.select`, `school.student.lookup`, `school.retry.attempt`, `school.student.validate` i `school.grade.response.prepare`. Przy fallbacku rejestrowane są bezpieczne zdarzenia `fallback.activated` albo `fallback.unavailable`. Circuit Breaker emituje zdarzenia zmiany stanów i odrzucenia. Odpowiedź 404 pozostaje błędem aplikacyjnym, a nie awarią infrastruktury. `school_discovery/tracing.py` nie instaluje globalnego `TracerProvider`; provider jest przypisany jawnie do danej aplikacji i klienta HTTPX.
+
+Wysyłaj testowy request i sprawdź Jaegera:
+
+```powershell
+.\test-tracing.ps1
+.\test-trace-propagation.ps1
+```
+
+Zweryfikowany trace live: `84fabc909eea4c11b5a23fdcd1bf4797`, 26 spanów (api-gateway: 10, grade-service: 12, student-service: 4), 26 unikalnych Span ID i jeden Trace ID. Jaeger API v3 potwierdziło relacje HTTPX Gateway → serwer grade-service → HTTPX grade-service → serwer student-service. Czasy spanów: Gateway server `54,798 ms`, Gateway HTTPX `46,695 ms`, grade server `40,519 ms`, grade HTTPX `8,532 ms`, student server `8,532 ms`; cała oś trace’a `54,799 ms`. Wszystkie trzy spany serwerowe zachowały `tracestate=copilot=smoke`. Jedyny rodzic spoza zwróconego trace’a to jawny span klienta testowego na granicy Gateway; pozostałe spany są połączone w jednym grafie.
+
+Wyniki: `test-tracing.ps1`, `test-trace-propagation.ps1`, `test-sampling.ps1`, `test-gateway.ps1`, `test-loadbalancing.ps1 -RequestCount 20` i `test-resilience.ps1` PASS. Pełny pytest: `185 passed` i jedno ostrzeżenie deprecacyjne Starlette/httpx. Round Robin rozdzielił 20 żądań `10/10` między dwie zdrowe instancje. Python 3.12.0, kompilacja, parser PowerShell i `git diff --check` PASS. JMeter: **NOT VERIFIED**.
+
+Pierwotna awaria nie oznaczała niedziałającego eksportera: wcześniejszy skrypt pytał o nieobsługiwane w Jaeger 2.23 `GET /api/traces?service=...`. Test używa teraz dokładnego `GET /api/v3/traces/{trace-id}` i ponawia odczyt, aż Jaeger zwróci wszystkie trzy usługi; OTLP eksportuje batche asynchronicznie, więc wczesne odpowiedzi API mogą być częściowe. Wysyłany jest rzeczywisty W3C `traceparent`/`tracestate`, a wynik sprawdza dokładny Trace ID, parentage, brak zduplikowanych spanów, pojedynczego zewnętrznego rodzica Gateway i request ID w odpowiedzi grade-service.
+
+W zachowanych starszych logach Gateway wystąpił `ConnectionResetError: [WinError 10054]` w callbacku asyncio Proactor po HTTP 200. Nie towarzyszył mu błąd HTTPX ani OTLP, a w najnowszym logu po testach go nie zaobserwowano. Konkretnego źródła zdalnego zamknięcia nie ustalono; nie ma dowodu na błąd aplikacyjny, więc kodu nie zmieniano.
+
+Otwórz Jaeger UI, wybierz usługę `api-gateway` albo `grade-service`, wyszukaj Trace ID i sprawdź drzewo, zdarzenia retry/breaker/fallback oraz czas najwolniejszego spanu. Skrypty nie wypisują odpowiedzi zawierającej dane studenta. `X-Request-ID` służy do korelacji żądania aplikacyjnego i nie zastępuje Trace ID.
+
+Lokalne porównanie próbkowania używa takiej samej liczby żądań i współbieżności dla wartości `1.0`, `0.5` i `0.1`:
+
+```powershell
+.\test-sampling.ps1 -Requests 100 -Concurrency 5
+```
+
+Ten test działa in-process przez ASGITransport i eksportuje do pamięci; raportuje faktyczną liczbę requestów, root trace/spanów i opóźnienie. Nie łączy się z Jaeger ani nie mierzy ruchu sieciowego. Liczba próbek przy małej próbie może różnić się od oczekiwanego prawdopodobieństwa. Istniejące `test-performance.ps1` pozostaje dodatkowym benchmarkiem HTTPX. Plan Apache JMeter jest w `performance\zadanie5.jmx`; zachowuje limit 5 wątków, ramp-up 2 s i 10 iteracji, nie zapisuje body/response headers i testuje wyłącznie stały punkt wejścia Gateway `8080`. Po zainstalowaniu JMeter można uruchomić:
+
+```powershell
+jmeter -n -t performance\zadanie5.jmx -l .runtime\zadanie5.jtl -e -o .runtime\jmeter-report
+```
+
+Wszystkie wyniki są osobno opisane w [DEMONSTRACJA_ZADANIE5.md](DEMONSTRACJA_ZADANIE5.md) i [RAPORT_DIAGNOSTYCZNY_ZADANIE5.md](RAPORT_DIAGNOSTYCZNY_ZADANIE5.md). `.\test-observability.ps1 -SkipLiveJaeger` uruchamia testy tracingu i sampling in-process bez Dockera, Consula ani zatrzymywania procesów. `.\test-observability.ps1` dodaje do tego testy live Gateway→Jaeger i wymaga, aby Consul, usługi, Gateway i Jaeger były już uruchomione. Raport nie oznacza testów live jako PASS, jeśli nie znaleziono faktycznie wyeksportowanego śladu.
